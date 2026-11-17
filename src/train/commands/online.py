@@ -2,8 +2,9 @@
 
 The observation is the env's float channels plus the LiDAR BEV image and the
 route channels (next/attack/turns, via RouteObsWrapper - the default);
-``--beams`` swaps the BEV image for 20 derived ultrasonic beams, and
-``--no-route-obs`` drops the route channels.
+``--beams`` swaps the BEV image for 20 derived ultrasonic beams,
+``--no-route-obs`` drops the route channels, and ``--frames N`` gives the policy
+the last N frames of every channel (SB3's VecFrameStack, at the vec-env layer).
 
 ``train.py online``: resumes automatically from the newest checkpoint under
 ``models/<ALGO>/``, and saves the latest weights on interrupt or when the run
@@ -25,13 +26,13 @@ import gymnasium as gym
 import numpy as np
 from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import VecEnvWrapper
+from stable_baselines3.common.vec_env import DummyVecEnv, VecEnvWrapper
 # Importing the package registers the env id used by gym.make below.
 import beamng_tech_env  # noqa: F401
 
 from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
 from train.common import (ALGOS, DEFAULT_EVAL_FREQ, REPLAY_PREFIX, ResumeFrom,
-                          find_latest_model)
+                          find_latest_model, frame_stack)
 
 
 class RewardComponentsCallback(BaseCallback):
@@ -132,8 +133,11 @@ class RewardComponentsCallback(BaseCallback):
                 bev = getattr(self.env, "_last_bev", None)
             if bev is not None:
                 arr = np.asarray(bev)
-                if arr.ndim == 4:
-                    arr = arr[0]
+                # the batched (and, with --frames, frame-stacked) BEV: the
+                # newest frame is the last channel, so keep reducing to the
+                # plain 2D grid TensorBoard can render
+                while arr.ndim > 2:
+                    arr = arr[-1]
                 self._tb_writer.add_image("crash/bev", arr, step)
         # the first step of a new episode (right after a done) logs the reset
         # bird's-eye view, so you can compare the start state against the crash
@@ -348,6 +352,7 @@ def cmd_online(args) -> None:
     endpoints = _parse_endpoints(args.endpoints) if args.endpoints else None
     use_beams = args.beams
     use_route_obs = not args.no_route_obs
+    frames = args.frames
 
     def _wrap_sub_env(env):
         if use_route_obs:
@@ -366,7 +371,7 @@ def cmd_online(args) -> None:
         venv = BeamNGTechHostedVectorEnv(endpoints, sub_env_wrapper=_wrap_sub_env)
         inner_env = venv  # the callback reads _last_info through get_attr
         # SB3 2.9 only accepts its own VecEnv subclasses (see the adapter)
-        env = SB3VecEnvAdapter(venv)
+        env = frame_stack(SB3VecEnvAdapter(venv), frames)
         for flag, name in ((args.replays, "--replays"),
                            (args.debug_window, "--debug-window")):
             if flag:
@@ -381,6 +386,11 @@ def cmd_online(args) -> None:
             # agent loop only pays for a non-blocking queue put (see debug.py)
             from beamng_tech_env.debug import DebugWindowWrapper
             env = DebugWindowWrapper(env)
+        if frames > 1:
+            # SB3 needs a vec env for frame stacking (VecFrameStack lives at
+            # that layer); the window above stays inside it, so it keeps
+            # displaying single frames (DummyVecEnv calls the factory once)
+            env = frame_stack(DummyVecEnv([lambda: env]), frames)
 
     if endpoints is not None:
         # eval reuses the training sub-envs (round-robin over the hosts), so no
@@ -388,6 +398,9 @@ def cmd_online(args) -> None:
         # waypoint) is passed explicitly because the stack-based detection
         # cannot reach across the network (see EvalRoutingWrapper)
         eval_env = RoundRobinEvalEnv(venv)
+        if frames > 1:
+            # the eval policy consumes the same stacked observation as training
+            eval_env = frame_stack(DummyVecEnv([lambda: eval_env]), frames)
         eval_callback = EvalCallback(eval_env, best_model_save_path=models_dir,
                                      log_path=log_dir, eval_freq=args.eval_freq,
                                      deterministic=True, render=False,

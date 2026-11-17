@@ -3,7 +3,9 @@
 The observation is the dataset's channels: the env's float channels plus the
 LiDAR BEV image and the route channels (next/attack/turns) when the dataset
 carries them; ``--beams`` swaps the BEV image for 20 derived ultrasonic beams
-instead.
+instead. ``--frames N`` feeds the policy the last N frames of every channel
+(the recorded episodes stay single-frame; the window is built per step, exactly
+as SB3's VecFrameStack does it online).
 
 ``train.py offline --algo {ppo,td3}`` - behavior cloning (SB3): PPO imitates
 the recorded actions by maximising their log-likelihood; TD3 is deterministic,
@@ -18,7 +20,8 @@ import torch as th
 
 from data.dataset import resolve_dataset
 from beamng_tech_env.wrappers import beams_space, obs_to_beams
-from train.common import ALGOS, DEFAULT_STEPS, load_training_dataset
+from train.common import (ALGOS, DEFAULT_STEPS, load_training_dataset,
+                          stack_window, stacked_space)
 
 
 def make_dummy_env(obs_space: gym.spaces.Space, act_space: gym.spaces.Space) -> gym.Env:
@@ -42,22 +45,25 @@ def make_dummy_env(obs_space: gym.spaces.Space, act_space: gym.spaces.Space) -> 
 
 
 def build_replay_buffer(dataset, use_beams: bool = True,
-                        device: str = "cpu"):
+                        device: str = "cpu", frames: int = 1):
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
-    mode: "beams" (20 floats, the default) or the raw "bev" image.
-    ``done`` is the terminated flag and each info carries
+    mode: "beams" (20 floats, the default) or the raw "bev" image, and with
+    every step observed as the last ``frames`` frames of each channel (1 = no
+    stacking). ``done`` is the terminated flag and each info carries
     TimeLimit.truncated so SB3 bootstraps across truncations."""
     from stable_baselines3.common.buffers import DictReplayBuffer
 
     float_keys = [k for k in dataset.observation_space.spaces.keys()
-                  if k not in ("bev", "road_bev")]
-    space = beams_space(dataset.observation_space, use_beams)
+                  if k != "bev"]
+    base = beams_space(dataset.observation_space, use_beams)
+    space = stacked_space(base, frames)
     buffer = DictReplayBuffer(len(dataset), space, dataset.action_space,
                               device=device)
     for ep in dataset.episodes:
         t = len(ep["reward"])
         beams = obs_to_beams(ep["obs"]) if use_beams else None
-        bev_keys = [k for k in ("bev", "road_bev") if k in ep["obs"]]
+        bev_keys = ["bev"] if "bev" in ep["obs"] else []
+        steps = []
         for s in range(t):
             obs = {k: ep["obs"][k][s] for k in float_keys}
             if use_beams:
@@ -65,15 +71,12 @@ def build_replay_buffer(dataset, use_beams: bool = True,
             else:
                 for key in bev_keys:
                     obs[key] = ep["obs"][key][s]
-            if s + 1 < t:
-                next_obs = {k: ep["obs"][k][s + 1] for k in float_keys}
-                if use_beams:
-                    next_obs["beams"] = beams[s + 1]
-                else:
-                    for key in bev_keys:
-                        next_obs[key] = ep["obs"][key][s + 1]
-            else:
-                next_obs = obs
+            steps.append(obs)
+        for s in range(t):
+            # the episode's last step has no successor: SB3's convention is to
+            # repeat the terminal observation
+            obs = stack_window(steps, s, frames, base)
+            next_obs = stack_window(steps, min(s + 1, t - 1), frames, base)
             buffer.add(
                 obs=obs,
                 next_obs=next_obs,
@@ -175,9 +178,13 @@ def _save(model, out) -> Path:
 def cmd_offline(args) -> None:
     args.steps = args.steps or DEFAULT_STEPS[args.algo]
     use_beams = args.beams
+    frames = args.frames
     dataset, _ = load_training_dataset(args)
     # SB3 behavior cloning: the observation is the dataset's channels (the
-    # BEV image by default, or the 20 beams with --beams)
-    buffer = build_replay_buffer(dataset, use_beams=use_beams, device=args.device)
-    obs_space = beams_space(dataset.observation_space, use_beams)
+    # BEV image by default, or the 20 beams with --beams), each step seen as
+    # the last ``frames`` frames of every channel
+    buffer = build_replay_buffer(dataset, use_beams=use_beams,
+                                 device=args.device, frames=frames)
+    obs_space = stacked_space(beams_space(dataset.observation_space, use_beams),
+                              frames)
     train_bc(args, buffer, obs_space, dataset.action_space)

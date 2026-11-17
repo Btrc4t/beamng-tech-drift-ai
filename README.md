@@ -302,16 +302,16 @@ replays.
 Use it to refresh a curated dataset after the env, the reward, or
 the observations change: the driving comes from the recorded `.rpl`, so the
 episodes stay faithful to what actually happened, while the derived
-channels (the road BEV, the reward, the beams) are recomputed with the
+channels (the BEV, the reward, the beams) are recomputed with the
 current code.
 
 By default it runs offline (no game). Each episode is rebuilt from its
 `.rpl` (the recorded pose and electrics are the ground truth for the
 driving): the pose/electrics-derived channels (drift, airspeed, gear, rpm,
-IMU, action), the road BEV (rasterized from the cached road network), and
-the reward (the current formula) are recomputed, while the channels the
-`.rpl` doesn't carry (the force feedback, the per-step damage) are reused
-from the original episode.
+IMU, action) and the reward (the current formula) are recomputed, while the
+channels the `.rpl` doesn't carry (the force feedback, the per-step damage)
+are reused from the original episode. The road network, rasterized from the
+cached navigraph, is recomputed too, as the reference that corrects the BEV.
 
 The `bev` channel is the corrected LiDAR: the original episode's LiDAR BEV,
 corrected against the road network, and the beams are re-computed on it.

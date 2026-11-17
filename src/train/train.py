@@ -29,8 +29,10 @@ pass the remaining steps in ``--steps``).
 The observation is the env's float channels plus the LiDAR BEV image and the
 route channels (next/attack/turns - the delta to the next route waypoint,
 the attack angle, and the upcoming route turns; the default). ``--beams``
-observes the 20 derived ultrasonic beams instead of the BEV image, and
-``--no-route-obs`` (online) drops the route channels. ``--ai-data`` also
+observes the 20 derived ultrasonic beams instead of the BEV image,
+``--no-route-obs`` (online) drops the route channels, and ``--frames N`` adds
+frame history: every channel carries the last N frames (SB3's VecFrameStack;
+the count is saved in the model, so ``drive`` picks it up by itself). ``--ai-data`` also
 trains on the synthetic AI driving data (``data/ai``, collected with
 ``data.collect --ai``). A split dataset (one split into ``train/`` and
 ``validation/`` by ``data.curate split``) trains on its ``train`` split by
@@ -39,6 +41,7 @@ default; ``--split`` selects another one.
     python train.py offline --data data
     python train.py offline --data data --ai-data
     python train.py offline --algo td3 --data data
+    python train.py offline --data data --frames 4
     python train.py offline --data data --init models/.../best_model.zip
 
 ``bootstrap`` - make an offline (BC) model ready to continue online. Loads the
@@ -52,7 +55,8 @@ way to do the BC -> online warm start.
 
 ``drive`` - drive the game with a saved model (SB3 .zip) and report the reward
 for each episode. The env is wrapped to match the model's observation (the
-route channels and/or the 20 beams instead of the BEV). ``--episodes N``
+route channels and/or the 20 beams instead of the BEV, and the frame stacking
+the model was trained with). ``--episodes N``
 drives N scenarios back to back, each a fresh reset at a different
 (reproducible) waypoint; with a fixed ``--seed`` every model starts from the
 same spot.
@@ -124,6 +128,12 @@ def main() -> None:
     p.add_argument("--no-route-obs", action="store_true",
                    help="don't add the route channels (next/attack/turns) to "
                         "the observation (they are on by default)")
+    p.add_argument("--frames", type=int, default=1,
+                   help="observe the last N frames of every channel (the BEV "
+                        "gains one image channel per frame, the vector "
+                        "channels grow along axis 0). SB3's VecFrameStack; "
+                        "1 = no stacking (default). The frame count is stored "
+                        "in the model, so drive/eval read it back")
     p.add_argument("--debug-window", action="store_true",
                    help="show a live cv2 debug window (BEV + beams + "
                         "telemetry) on a background thread, so the agent "
@@ -173,6 +183,11 @@ def main() -> None:
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
+    p.add_argument("--frames", type=int, default=1,
+                   help="imitate with the last N frames of every channel as "
+                        "the observation (the recorded episodes stay "
+                        "single-frame; the window is built per step, exactly "
+                        "as online training stacks them). 1 = no stacking")
     p.set_defaults(func=cmd_offline)
 
     p = sub.add_parser("drive", help="drive the game with a saved model")

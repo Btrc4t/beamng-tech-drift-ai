@@ -816,13 +816,8 @@ def _render_video(ep, out_path, fps, width, workers=None):
     import cv2
 
     T = len(ep["reward"])
-    # the BEV the debug window shows: the (road-corrected) LiDAR BEV, or the
-    # road BEV (scaled to uint8) for datasets that predate it; the road_bev
-    # channel itself is dropped (the window renders only the BEV)
-    obs = {k: v for k, v in ep["obs"].items() if k != "road_bev"}
-    if "bev" not in obs:
-        obs["bev"] = (np.clip(ep["obs"]["road_bev"], 0.0, 1.0)
-                      * 255.0).astype(np.uint8)
+    # the BEV the debug window shows: the (road-corrected) LiDAR BEV
+    obs = ep["obs"]
     data = (obs, ep["action"], ep["reward"])
     # the route render data: the recorded world-coordinate geometry + the
     # per-step BEV pose, plus the per-frame gate states (replayed from the
