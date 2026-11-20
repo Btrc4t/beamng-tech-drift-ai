@@ -65,6 +65,7 @@ from beamng_tech_env.core.constants import (
     gear_to_action,
 )
 from beamng_tech_env.core.obs import (
+    bev_rotation_angle,
     correct_lidar_bev,
     derive_imu,
     drift_from_state,
@@ -253,6 +254,10 @@ def _regenerate_offline(ep, rpl, navigraph):
     action_hist, reward_hist, info_hist = [], [], []
     prev_state = None
     prev_pos = None
+    # the BEV grid rotation of the previous step, reused by a step that
+    # registers a hit (the same travel-direction freeze the live env applies,
+    # see VehicleRig._bev_rotation_angle)
+    prev_angle = 0.0
     for i in range(T):
         state = states[i]
         e = electrics[i] or {}
@@ -286,11 +291,23 @@ def _regenerate_offline(ep, rpl, navigraph):
             ], dtype=np.float32),
             gear_to_action(int(round(gear))),
         ])
+        # the per-step damage is reused from the original episode (the .rpl
+        # does not record it): it feeds both the reward and the travel-direction
+        # freeze below
+        dmg_delta = 0.0
+        if ep is not None:
+            dmg_delta = float(ep["info"][i].get("reward_components", {})
+                              .get("dmg_delta", 0.0))
+        # the grid rotation for this step, frozen to the previous step's on a
+        # hit: a crash pose has no reliable travel direction
+        angle = bev_rotation_angle(drift, gear, damage_delta=dmg_delta,
+                                   prev_angle=prev_angle)
+        prev_angle = angle
         # the road grid (1.0 = drivable) around the car, from the cached
         # network (used to correct the LiDAR BEV below); an all-zero grid
         # when the rasterization fails
         try:
-            fwd, left = car_grid_axes(state, gear)
+            fwd, left = car_grid_axes(state, gear, angle=angle)
             road = navigraph.to_bev(state["pos"], fwd=fwd, left=left)
         except Exception:
             road = np.zeros((BEV_N, BEV_N), float)
@@ -307,10 +324,6 @@ def _regenerate_offline(ep, rpl, navigraph):
         distance = (0.0 if prev_pos is None
                     else float(np.linalg.norm(state["pos"] - prev_pos)))
         prev_pos = state["pos"]
-        dmg_delta = 0.0
-        if ep is not None:
-            dmg_delta = float(ep["info"][i].get("reward_components", {})
-                              .get("dmg_delta", 0.0))
         reward, comps = compute_reward(
             distance, drift["scoreAdded"], dmg_delta, 0.0,
             offroad=on_road is False, reversing=drift["reversing"])
