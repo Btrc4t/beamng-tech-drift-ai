@@ -9,3 +9,8 @@ data/roads/
 
 # MyST build outputs
 _build
+
+# packaging outputs (pip install -e src/data)
+*.egg-info/
+build/
+dist/
