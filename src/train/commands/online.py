@@ -35,6 +35,20 @@ from train.common import (ALGOS, DEFAULT_EVAL_FREQ, REPLAY_PREFIX, ResumeFrom,
                           find_latest_model, frame_stack)
 
 
+def _bev_frame(bev) -> np.ndarray:
+    """The newest BEV grid as a single-channel (1, H, W) image for TensorBoard.
+
+    The BEV can arrive batched (one grid per game) and, with --frames, stacked
+    along its channel axis; in both cases the newest grid is the last entry. The
+    remaining grid gets its channel dimension back, because add_image expects a
+    CHW array and fails on a bare (H, W) one.
+    """
+    arr = np.asarray(bev)
+    while arr.ndim > 2:
+        arr = arr[-1]
+    return arr[None, ...]
+
+
 class RewardComponentsCallback(BaseCallback):
     """Log the env's per-step reward components to TensorBoard.
 
@@ -132,19 +146,14 @@ class RewardComponentsCallback(BaseCallback):
             if bev is None:
                 bev = getattr(self.env, "_last_bev", None)
             if bev is not None:
-                arr = np.asarray(bev)
-                # the batched (and, with --frames, frame-stacked) BEV: the
-                # newest frame is the last channel, so keep reducing to the
-                # plain 2D grid TensorBoard can render
-                while arr.ndim > 2:
-                    arr = arr[-1]
-                self._tb_writer.add_image("crash/bev", arr, step)
+                self._tb_writer.add_image("crash/bev", _bev_frame(bev), step)
         # the first step of a new episode (right after a done) logs the reset
         # bird's-eye view, so you can compare the start state against the crash
         if self._prev_done:
             reset_bev = getattr(self.env, "_reset_bev", None)
             if reset_bev is not None:
-                self._tb_writer.add_image("episode_start/bev", np.asarray(reset_bev), step)
+                self._tb_writer.add_image("episode_start/bev", _bev_frame(reset_bev),
+                                         step)
             # log the numeric spawn channels (rpm/gear/airspeed/...) so the real
             # start observation is inspectable, not just the BEV image
             reset_obs = getattr(self.env, "_reset_obs", None)
