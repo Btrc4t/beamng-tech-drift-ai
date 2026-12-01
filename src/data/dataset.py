@@ -42,13 +42,19 @@ loop can sample batches exactly like an on-policy/off-policy algorithm does.
 """
 import pickle
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 import numpy as np
 import torch
+from beamng_tech_env.core.constants import ALLOWED_GEARS, STEERING_AXES
 from gymnasium import spaces
 
 from data.collector import _arrays_to_obs
+
+# the action layout the env uses: two steering axes (left, right), brake,
+# parking brake, one value per allowed gear (that gear value is also the
+# throttle - there is no separate throttle pedal)
+ACTION_DIM = STEERING_AXES + 2 + len(ALLOWED_GEARS)
 
 # split directory names; the Hugging Face Hub auto-detects a dataset's splits
 # from directories named like this (see the Hub's "data files configuration"
@@ -137,6 +143,23 @@ class TrajectoryDataset(torch.utils.data.Dataset):
             self.action_space: spaces.Space = pickle.loads(
                 data["space_act"].tobytes())
             self.env_meta: dict = pickle.loads(data["env_meta"].tobytes())
+
+        recorded_dim = getattr(self.action_space, "shape", (0,))[0]
+        if recorded_dim != ACTION_DIM:
+            print(f"warning: the recorded actions are {recorded_dim}-dim but the env's "
+                  f"action space is {ACTION_DIM}-dim (steering is two left/right axes "
+                  "now). Re-collect the data, or regenerate it from its .rpl files "
+                  "(python -m data.regenerate) before training on it.")
+        elif getattr(self.action_space, "low", None) is not None \
+                and self.action_space.low[STEERING_AXES] < 0.0:
+            # the pedal slot used to be a combined throttle/brake axis; the env
+            # now reads it as the brake pedal and takes the throttle from the
+            # gear vector, so old recordings would be driven backwards
+            print("warning: the recorded actions still carry a combined "
+                  "throttle/brake pedal; the env now reads that slot as the brake "
+                  "only and takes the throttle from the gear vector. Regenerate the "
+                  "data from its .rpl files (python -m data.regenerate) or re-collect "
+                  "it before training on it.")
 
         self.episodes: list[dict] = [self._load_episode(path) for path in paths]
 
