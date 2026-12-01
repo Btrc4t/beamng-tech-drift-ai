@@ -5,8 +5,10 @@
 #
 # Game commands (tests, collection, training, benchmark) also need an X
 # display: DISPLAY and XAUTHORITY must be set in your shell.
+#
+# The python environment is the uv-managed .venv created by `uv sync` in the
+# repo root; it needs no path here.
 
-export VENV_PATH=~/Projects/venv
 export BNG_HOME=~/Projects/BeamNG.tech.v0.39.4.0
 
 # cupy is useful when you have more than one GPU, helps process the observation

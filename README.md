@@ -12,7 +12,7 @@ Trained model weights are public under the `published/` directory
 can drive a trained policy without training one first. To see it in action, use the `drive` subcommand of the train module (with `env-drift-tools` sourced; first complete the [Setup](#setup)):
 
 ```bash
-"$VENV_PATH/bin/python" src/train/train.py drive \
+uv run src/train/train.py drive \
   --model published/models/TD3/2026.10.27-11.12/best_model.zip --seed 78 --episodes 10
 ```
 
@@ -41,7 +41,9 @@ data (needs the `git-lfs` tool).
 The `published/` artifacts are stored with git-lfs as well; with the tool installed, a clone fetches them
 automatically.
 
-You need to create a Python virtualenv, to have the local packages installed editable, and to have a licensed copy of BeamNG.tech on disk.
+You need [uv](https://docs.astral.sh/uv/) installed and a licensed copy of
+BeamNG.tech on disk. `uv` manages the virtualenv (`.venv` in the repo root) and
+installs the local packages editable.
 
 1. Clone the repo with its submodules (or update an existing clone), then
    fetch the dataset's git-lfs files (optionally):
@@ -53,27 +55,29 @@ You need to create a Python virtualenv, to have the local packages installed edi
    git -C data/human lfs pull
    ```
 
-2. Create the virtualenv (Python 3.14) and install the dependencies:
+2. Create the virtualenv and install every dependency (Python 3.12 or newer;
+   `uv` picks an interpreter that satisfies `pyproject.toml`):
 
    ```bash
-   python3.14 -m venv venv
-   venv/bin/pip install -r requirements.txt
+   uv venv
+   uv sync
    ```
 
-3. Install the local packages (the environment and the data tools):
+   `uv sync` reads `pyproject.toml`, pins the versions from the committed
+   `uv.lock`, and installs the two local packages (`src/env/gymnasium` and
+   `src/data`) editable, so there is no extra step.
 
-   ```bash
-   venv/bin/pip install -e src/env/gymnasium -e src/data
-   ```
-
-4. Create the `env-drift-tools` file from the example then place your
-   machine's paths in the `env-drift-tools` file (the virtualenv and
-   the BeamNG.tech install folder), then load it before running commands:
+3. Create the `env-drift-tools` file from the example then place your
+   machine's paths in the `env-drift-tools` file (the BeamNG.tech install
+   folder), then load it before running commands:
 
    ```bash
    cp env-drift-tools.example env-drift-tools
    source env-drift-tools
    ```
+
+   The code that launches the game also reads `env-drift-tools` directly, so
+   the BeamNG.tech install folder is found even when the file is not sourced.
 
 ## GPU processing (cupy)
 
@@ -82,7 +86,7 @@ The `env-drift-tools` file sets `USE_CUPY=false` to force the CPU backend
 (cupy is not even imported, and the GPU transfers become no-ops), equivalent to:
 
 ```bash
-USE_CUPY=0 "$VENV_PATH/bin/python" src/train/train.py online
+USE_CUPY=0 uv run src/train/train.py online
 ```
 
 `USE_CUPY` is disabled in the `env-drift-tools` file on the assumption that you don't have multiple nvidia GPUs (having just one burdens the same GPU the BeamNG.tech renderer uses), so if you do have multiple GPUs, opt-in by changing it.
@@ -126,11 +130,11 @@ Trains on a recorded dataset with no game: behavior cloning for PPO/TD3.
 ```bash
 # behavior cloning, PPO or TD3 (no game needed)
 # - PPO
-"$VENV_PATH/bin/python" src/train/train.py offline --data data
+uv run src/train/train.py offline --data data
 # - TD3
-"$VENV_PATH/bin/python" src/train/train.py offline --algo td3 --data data
+uv run src/train/train.py offline --algo td3 --data data
 # resume an interrupted run (pass the remaining steps)
-"$VENV_PATH/bin/python" src/train/train.py offline --data data \
+uv run src/train/train.py offline --data data \
   --init models/bc/ppo/human_steps37000.zip --steps 163000
 ```
 
@@ -139,7 +143,7 @@ Loads a saved model (SB3 `.zip`) and drives the game with it.
 With a fixed `--seed` it starts every run from the same waypoint
 so results are comparable. The game closes when one episode ends, unless you pass `--episodes` with a higher count.
 ```bash
-"$VENV_PATH/bin/python" src/train/train.py drive \
+uv run src/train/train.py drive \
   --model models/bc/td3/human_steps100000.zip --seed 42 --episodes 1
 ```
 
@@ -167,7 +171,7 @@ When training, it's possible to use multiple endpoints by passing a csv of `host
 #and on a machine you expect to access remotely (bind a visible IP).
 ./host_game.py 192.168.1.2 25252
 # train using both game instances
-"$VENV_PATH/bin/python" src/train/train.py online --algo td3 --action-noise 0.05 --timesteps 600000 --endpoints localhost:25252,192.168.1.2:25252
+uv run src/train/train.py online --algo td3 --action-noise 0.05 --timesteps 600000 --endpoints localhost:25252,192.168.1.2:25252
 ```
 
 If you don't use `--endpoints`, one environment instance is started automatically.
@@ -198,10 +202,10 @@ real time; when it ends the command exits and closes the game.
 
 ```bash
 # launch the game and play episode 6's replay
-"$VENV_PATH/bin/python" -m data.curate play --data data --episode 6
+uv run python -m data.curate play --data data --episode 6
 
 # or play a .rpl file directly
-"$VENV_PATH/bin/python" -m data.curate play --replay <path/to/file.rpl>
+uv run python -m data.curate play --replay <path/to/file.rpl>
 ```
 
 ### Tests
@@ -212,11 +216,26 @@ once per session (about 48 s) and need `BNG_HOME` plus a display.
 
 ```bash
 # fast tests only (no game)
-"$VENV_PATH/bin/python" -m pytest -m "not game" src/env/gymnasium/tests
+uv run pytest -m "not game" src/env/gymnasium/tests
 
 # everything, including the game tests
-"$VENV_PATH/bin/python" -m pytest src/env/gymnasium/tests
+uv run pytest src/env/gymnasium/tests
+uv run pytest src/data/tests
 ```
+
+### Linting
+
+`ruff` is the lint baseline and its configuration (target version, line length,
+selected rules) lives in `pyproject.toml`, so it applies to the whole repo:
+
+```bash
+uv run ruff check src
+```
+
+Commit hooks run the same rules: `uv run pre-commit install` once, then `ruff`
+checks every commit. Formatting is left to the author (the aligned
+observation-space literals are deliberate), so `ruff format` is configured but
+not enforced.
 
 ### Data collection
 
@@ -232,23 +251,23 @@ Ctrl+C.
 
 ```bash
 # drive it yourself: random spawn each episode, until Ctrl+C
-"$VENV_PATH/bin/python" -m data.collect --out data --human
+uv run python -m data.collect --out data --human
 
 # let the game's built-in AI drive and collect (synthetic data)
-"$VENV_PATH/bin/python" -m data.collect --out data/ai --ai --episodes 20
+uv run python -m data.collect --out data/ai --ai --episodes 20
 
 # 20 random episodes (no policy)
-"$VENV_PATH/bin/python" -m data.collect --out data/random --episodes 20
+uv run python -m data.collect --out data/random --episodes 20
 
 # roll out a trained PPO model (replays are only recorded in --human/--ai mode)
-"$VENV_PATH/bin/python" -m data.collect --out data/ppo --episodes 10 \
+uv run python -m data.collect --out data/ppo --episodes 10 \
   --model models/PPO/<run>/best_model.zip --algo ppo
 
 # watch a recorded drift in-game (no collection)
-"$VENV_PATH/bin/python" -m data.collect --play <file.rpl>
+uv run python -m data.collect --play <file.rpl>
 
 # drive it yourself with no collection (debug/inspection; --debug adds the live window)
-"$VENV_PATH/bin/python" -m data.collect --drive
+uv run python -m data.collect --drive
 ```
 
 ### Data curation
@@ -259,31 +278,31 @@ synthetic launch data from TensorBoard spawn observations.
 
 ```bash
 # list episode lengths, damage, spawn, and file paths
-"$VENV_PATH/bin/python" -m data.curate list --data data
+uv run python -m data.curate list --data data
 
 # preview, then cut each episode at its first damage step
 # (--margin also cuts that many steps before the damage)
-"$VENV_PATH/bin/python" -m data.curate truncate-damage \
+uv run python -m data.curate truncate-damage \
   --data data --dry-run
-"$VENV_PATH/bin/python" -m data.curate truncate-damage \
+uv run python -m data.curate truncate-damage \
   --data data --margin 5
 
 # cut the last N steps off the short episodes (under 1190 steps,
 # usually damage-ended); --margin is required
-"$VENV_PATH/bin/python" -m data.curate truncate-short \
+uv run python -m data.curate truncate-short \
   --data data --margin 20
 
 # delete episodes shorter than 10 s
-"$VENV_PATH/bin/python" -m data.curate delete-short \
+uv run python -m data.curate delete-short \
   --data data --min-seconds 10
 
 # copy this dataset's .rpl replays out of the game folder
-"$VENV_PATH/bin/python" -m data.curate collect-replays --data data
+uv run python -m data.curate collect-replays --data data
 
 # split into train/ and validation/ (the Hugging Face Hub layout; the
 # assignment is a deterministic hash of the episode name + seed, so
 # re-running is a no-op and new episodes don't reshuffle the splits)
-"$VENV_PATH/bin/python" -m data.curate split \
+uv run python -m data.curate split \
   --data data/human --val-ratio 0.1 --seed 42
 
 # build synthetic launch data from the newest TensorBoard run: each spawn
@@ -291,7 +310,7 @@ synthetic launch data from TensorBoard spawn observations.
 # with a launch action that engages a gear (80% 1st, 20% reverse) + throttle.
 # Output goes to <data>/synthetic, which offline training picks up
 # automatically; --data may be the data root (data/) to auto-resolve the dataset
-"$VENV_PATH/bin/python" -m data.curate synthetic --data data
+uv run python -m data.curate synthetic --data data
 ```
 
 ### Data regeneration
@@ -328,18 +347,18 @@ dataset's numbering (a skipped episode leaves a gap, not a shift).
 
 ```bash
 # offline (the default): no game, the road network comes from the cache
-"$VENV_PATH/bin/python" -m data.regenerate \
+uv run python -m data.regenerate \
   --data data/human-original --out data/human
 
 # live: play each .rpl in the game and read the LiDAR BEV (FFB not possible)
-"$VENV_PATH/bin/python" -m data.regenerate \
+uv run python -m data.regenerate \
   --data data/human-original --out data/human --lidar
 
 # a single .rpl, only the first N episodes, or one episode by its index
-"$VENV_PATH/bin/python" -m data.regenerate --data <one.rpl> --out data/regen
-"$VENV_PATH/bin/python" -m data.regenerate \
+uv run python -m data.regenerate --data <one.rpl> --out data/regen
+uv run python -m data.regenerate \
   --data data/human-original --out data/human --limit 10
-"$VENV_PATH/bin/python" -m data.regenerate \
+uv run python -m data.regenerate \
   --data data/human-original --out data/human --episode 17
 ```
 
@@ -362,14 +381,14 @@ game's Lua side. The benchmark scripts live in the env's test folder, next
 to the pytest suite that asserts the same numbers (`test_benchmark.py`):
 
 ```bash
-"$VENV_PATH/bin/python" src/env/gymnasium/tests/benchmark_single.py
+uv run src/env/gymnasium/tests/benchmark_single.py
 ```
 
 `benchmark_remote.py` (same folder) measures the ZeroMQ hosting path
 (`host_game.py`) against the direct env:
 
 ```bash
-"$VENV_PATH/bin/python" src/env/gymnasium/tests/benchmark_remote.py
+uv run src/env/gymnasium/tests/benchmark_remote.py
 ```
 
 ### TensorBoard
@@ -377,7 +396,7 @@ to the pytest suite that asserts the same numbers (`test_benchmark.py`):
 Training and eval metrics land in `logs/`, so to see them in the tensorboard web interface use:
 
 ```bash
-"$VENV_PATH/bin/tensorboard" --logdir logs
+uv run tensorboard --logdir logs
 ```
 
 ### Jupyter Notebooks
@@ -385,5 +404,5 @@ Training and eval metrics land in `logs/`, so to see them in the tensorboard web
 The `docs` are jupyter notebooks, which also can run python code, so host them locally with:
 
 ```bash
-"$VENV_PATH/bin/python" -m jupyter notebook
+uv run jupyter notebook
 ```

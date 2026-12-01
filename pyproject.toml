@@ -1,0 +1,64 @@
+# uv project: `uv sync` creates .venv and installs everything (including the
+# local, editable packages), `uv run <cmd>` runs a command inside it.
+[project]
+name = "drift-ai"
+version = "0.1.0"
+description = "BeamNG.tech drift RL: environment, training and data tools"
+requires-python = ">=3.12"
+dependencies = [
+  "beamngpy==1.36",
+  "cupy-cuda13x==14.2.0",
+  "gymnasium==1.0.0",
+  "matplotlib==3.11.2",
+  "msgpack==1.2.2",
+  "numpy==2.5.3",
+  "opencv-python==5.0.0.93",
+  "pyzmq==27.2.0",
+  "scipy==1.18.1",
+  "stable-baselines3==2.9.0",
+  "tensorboard==2.21.0",
+  "torch==2.14.0",
+  # the two local packages, installed editable from this repo
+  "beamng_tech_env",
+  "drift-data",
+]
+
+[dependency-groups]
+dev = [
+  "pytest==9.1.1",
+  "ruff==0.17.6",
+  "pre-commit==4.4.0",
+]
+
+[tool.uv.sources]
+beamng_tech_env = { path = "src/env/gymnasium", editable = true }
+drift-data = { path = "src/data", editable = true }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+exclude = [
+  "_build",
+  "docs",
+  "src/investigation",
+  "/data",
+  "/published",
+  "/models",
+  "/logs",
+  ".venv",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# train.py puts src/ on sys.path before importing its own subpackages
+"src/train/train.py" = ["E402"]
+
+[tool.pytest.ini_options]
+markers = [
+  "game: tests that launch BeamNG.drive (slow, need BNG_HOME/DISPLAY/XAUTHORITY)",
+]
+
+[tool.ruff.format]
+quote-style = "double"

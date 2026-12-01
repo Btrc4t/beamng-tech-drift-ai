@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "drift-data"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
   "gymnasium",
   "numpy",
@@ -17,7 +17,9 @@ dependencies = [
   "stable-baselines3",
 ]
 # also needs the local beamng_tech_env package (src/env/gymnasium); it is not
-# on PyPI, so it is installed separately (see the README)
+# on PyPI, so the drift-ai project installs it editable via uv (see the
+# README). Exact versions are pinned by the project's uv.lock; this list only
+# names what has to be importable.
 
 [tool.setuptools]
 # the "data" package is the project directory itself
