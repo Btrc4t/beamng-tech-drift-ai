@@ -2,11 +2,21 @@
 import gymnasium as gym
 import numpy as np
 import pytest
+from beamng_tech_env.core.constants import (
+    DEFAULT_STEERING_WHEEL_LOCK,
+    STEERING_AXES,
+    gear_to_action,
+    pedals_from_action,
+    steering_action_from_position,
+    steering_position_from_action,
+)
 
 from data.collector import TrajectoryCollector
 from data.dataset import load_dataset, resolve_dataset, to_replay_buffer
 from data.replay import BeamNGReplayRecorder
-from beamng_tech_env.core.constants import gear_to_action
+
+# the human-mode stand-in ramps the wheel to full lock over this many steps
+RAMP_STEPS = 10
 
 
 class HumanTinyEnv(gym.Wrapper):
@@ -28,12 +38,10 @@ class HumanTinyEnv(gym.Wrapper):
         obs, reward, terminated, truncated, info = super().step(action)
         gear = 0 if self._t < 3 else 1  # matches the tiny env's obs gear
         info["applied_action"] = np.concatenate([
-            np.array([
-                min(1.0, self._t * 0.25),  # steering ramps up to full lock
-                0.5,                       # throttle held
-                0.0,                       # no parking brake
-            ], dtype=np.float32),
-            gear_to_action(gear),          # gear (the real env's action encoding)
+            steering_action_from_position(  # a steady ramp up to full lock
+                min(self._t, RAMP_STEPS) * DEFAULT_STEERING_WHEEL_LOCK / RAMP_STEPS),
+            np.array([0.0, 0.0], dtype=np.float32),  # no brake, no park brake
+            gear_to_action(gear, 0.5),               # gear, its value the throttle
         ])
         return obs, reward, terminated, truncated, info
 
@@ -93,7 +101,7 @@ def test_collect_and_reload_roundtrip(tiny_env, tmp_path):
     assert set(item.keys()) == {"obs", "action", "reward", "next_obs",
                                 "terminated", "truncated", "info"}
     assert set(item["obs"].keys()) == set(tiny_env.observation_space.spaces.keys())
-    assert item["obs"]["bev"].shape == (1, 36, 36)
+    assert item["obs"]["bev"].shape == tiny_env.observation_space.spaces["bev"].shape
     assert item["obs"]["bev"].dtype == np.uint8
     assert item["action"].shape == tiny_env.action_space.shape
 
@@ -107,7 +115,7 @@ def test_collect_and_reload_roundtrip(tiny_env, tmp_path):
     assert buffer.size() == len(dataset)
     batch = buffer.sample(16)
     assert batch.actions.shape == (16, *tiny_env.action_space.shape)
-    assert batch.observations["bev"].shape == (16, 1, 36, 36)
+    assert batch.observations["bev"].shape == (16, *tiny_env.observation_space.spaces["bev"].shape)
     assert batch.dones.shape == (16, 1)
 
 
@@ -201,7 +209,8 @@ def _split_dataset(tiny_env, tmp_path, n_episodes=8, seed=7):
 def test_curate_split(tiny_env, tmp_path, capsys):
     """split moves the episodes into train/ and validation/ (the Hub split
     layout), writes the dataset card, and is deterministic and idempotent."""
-    from data.curate import _split_fraction, main as curate_main
+    from data.curate import _split_fraction
+    from data.curate import main as curate_main
 
     ds, n_train, n_val = _split_dataset(tiny_env, tmp_path)
     out = capsys.readouterr().out
@@ -302,6 +311,7 @@ def test_load_training_dataset_split(tiny_env, tmp_path, capsys):
     """A split dataset trains on its train split by default; --split
     overrides it."""
     import argparse
+
     from train.common import load_training_dataset
 
     root = tmp_path / "data"
@@ -326,6 +336,7 @@ def test_load_training_dataset_ai_data(tiny_env, tmp_path):
     """--ai-data adds the synthetic AI data (data/ai) to the resolved
     dataset; without it the training data is the resolved dataset alone."""
     import argparse
+
     from train.common import load_training_dataset
 
     root = tmp_path / "data"
@@ -357,10 +368,9 @@ def test_collect_human_mode(tiny_env, tmp_path):
     # dummy zeros the collector steps with
     with np.load(tmp_path / "ds" / "episode_000000.npz", allow_pickle=True) as data:
         actions = data["action"]
-    assert actions[0][0] == pytest.approx(0.25)   # t=1
-    assert actions[1][0] == pytest.approx(0.5)    # t=2
-    assert actions[3][0] == pytest.approx(1.0)    # t=4 -> full lock
-    assert actions[7][0] == pytest.approx(1.0)    # stays clipped
+    assert actions[0][:STEERING_AXES] == pytest.approx([0.0, 0.1])
+    assert steering_position_from_action(actions[0][:STEERING_AXES]) == pytest.approx(45.0)   # t=1
+    assert steering_position_from_action(actions[7][:STEERING_AXES]) == pytest.approx(360.0)   # t=8
 
 
 def test_collect_ai_mode(tiny_env, tmp_path):
@@ -376,19 +386,23 @@ def test_collect_ai_mode(tiny_env, tmp_path):
 
     with np.load(tmp_path / "ds" / "episode_000000.npz", allow_pickle=True) as data:
         actions = data["action"]
-    assert actions[0][0] == pytest.approx(0.25)   # t=1
-    assert actions[7][0] == pytest.approx(1.0)    # stays clipped
-    assert np.allclose(actions[:, 1], 0.5)        # throttle
+    assert steering_position_from_action(actions[0][:STEERING_AXES]) == pytest.approx(45.0)   # t=1
+    assert steering_position_from_action(actions[7][:STEERING_AXES]) == pytest.approx(360.0)  # the ramp keeps climbing
+    assert np.allclose(actions[:, STEERING_AXES], 0.0)          # brake idle
     # the gear vector uses the env's action encoding (gear_to_action), not the
-    # obs encoding: neutral (t<3) -> gear_to_action(0), 1st (t>=3) -> gear_to_action(1)
-    assert np.allclose(actions[:2, 3:], gear_to_action(0))
-    assert np.allclose(actions[2:, 3:], gear_to_action(1))
-    assert np.allclose(actions[:, 2], 0.0)        # parking brake
+    # obs encoding: neutral (t<3) -> gear_to_action(0), 1st (t>=3) -> 1st gear
+    # carrying the half throttle
+    assert np.allclose(actions[:2, STEERING_AXES + 2:], gear_to_action(0, 0.5))
+    assert np.allclose(actions[2:, STEERING_AXES + 2:], gear_to_action(1, 0.5))
+    assert np.allclose(actions[:, STEERING_AXES + 1], 0.0)      # parking brake
+    # the gear value is the throttle the env would apply
+    assert pedals_from_action(actions[2])[0] == pytest.approx(0.5)
+    assert pedals_from_action(actions[0])[0] == pytest.approx(0.0)
 
     # the dataset loads and the actions are the applied ones
     dataset = load_dataset(tmp_path / "ds")
     assert len(dataset) == 2 * 8
-    assert dataset[0]["action"][0] == pytest.approx(0.25)
+    assert steering_position_from_action(dataset[0]["action"][:STEERING_AXES]) == pytest.approx(45.0)
 
 
 def test_collect_human_infinite_interrupt(tiny_env, tmp_path):
@@ -413,10 +427,11 @@ def test_collect_human_infinite_interrupt(tiny_env, tmp_path):
 
 
 def test_bc_training_reduces_loss(tiny_env, tmp_path, capsys):
-    from train.commands.offline import train_bc, make_dummy_env
     import argparse
+
     from stable_baselines3 import PPO
-    from stable_baselines3.ppo import MultiInputPolicy as PPOMultiInputPolicy
+
+    from train.commands.offline import make_dummy_env, train_bc
 
     ds = tmp_path / "ds"
     TrajectoryCollector(tiny_env, out_dir=ds).collect_episodes(

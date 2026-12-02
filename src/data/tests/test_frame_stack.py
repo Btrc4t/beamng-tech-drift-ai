@@ -158,8 +158,10 @@ def test_replay_buffer_observes_the_window(tiny_env, tmp_path):
     dataset = load_dataset(ds)
     buffer = build_replay_buffer(dataset, use_beams=False, frames=FRAMES)
     space = buffer.observation_space
-    # the conftest tiny env's BEV is 36x36
-    assert space.spaces["bev"].shape == (FRAMES, 36, 36)
+    # the conftest tiny env's BEV is the real size, so the beams can be derived
+    # from it
+    bev_shape = tiny_env.observation_space.spaces["bev"].shape
+    assert space.spaces["bev"].shape == (FRAMES, *bev_shape[1:])
     assert space.spaces["turns"].shape == (FRAMES * 3,)
     assert all(space.contains({k: v[i][0] for k, v in buffer.observations.items()})
                for i in range(buffer.pos))
@@ -167,6 +169,6 @@ def test_replay_buffer_observes_the_window(tiny_env, tmp_path):
     # carries the spawn frame last (the buffer keeps a leading step axis)
     spawn = dataset.episodes[0]["obs"]["bev"][0]
     first = buffer.observations["bev"][0][0]
-    np.testing.assert_array_equal(first[:FRAMES - 1], np.zeros((FRAMES - 1, 36, 36),
-                                                               np.uint8))
+    np.testing.assert_array_equal(first[:FRAMES - 1],
+                                  np.zeros((FRAMES - 1, *bev_shape[1:]), np.uint8))
     np.testing.assert_array_equal(first[-1], spawn[0])
