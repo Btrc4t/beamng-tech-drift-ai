@@ -137,6 +137,7 @@ def test_collect_with_replay_recorder(tiny_env, tmp_path):
 
     # the replay name is persisted in the episode npz
     dataset = load_dataset(tmp_path / "ds")
+    assert len(dataset.episodes) == len(stats)
     with np.load(tmp_path / "ds" / "episode_000000.npz", allow_pickle=True) as data:
         assert str(data["replay"]) == stats[0]["replay"]
 
@@ -146,6 +147,28 @@ def test_replay_recorder_no_stream(tiny_env, tmp_path):
     assert recorder.start(0) is None
     assert recorder.is_recording is False
     assert recorder.stop(0) is None
+
+
+def test_collect_episodes_spawn_fresh(tiny_env, tmp_path):
+    """Recording resets with fresh_spawn, so every episode starts at a new spawn
+    point instead of continuing from where the previous one ended (the env's
+    checkpoint/resume pose, which training keeps)."""
+    resets = []
+
+    class LoggingEnv(gym.Wrapper):
+        def reset(self, seed=None, options=None):
+            resets.append(options or {})
+            return super().reset(seed=seed, options=options)
+
+    TrajectoryCollector(LoggingEnv(tiny_env), out_dir=tmp_path / "ds").collect_episodes(
+        n_episodes=2, policy=None, max_steps=4, verbose=False)
+    assert all(r.get("fresh_spawn") for r in resets)
+
+    # opting out keeps the resume behaviour
+    resets.clear()
+    TrajectoryCollector(LoggingEnv(tiny_env), out_dir=tmp_path / "ds2").collect_episodes(
+        n_episodes=1, policy=None, max_steps=4, verbose=False, fresh_spawn=False)
+    assert not resets[0].get("fresh_spawn")
 
 
 def _make_dataset(root, name):

@@ -56,6 +56,34 @@ def _arrays_to_obs(arrays: dict) -> Any:
     return {k: v for k, v in arrays.items()}
 
 
+# -- steering delay ----------------------------------------------------------
+# A recorded row pairs the observation taken just before the step with the
+# action applied during it, and the env reads the wheel in that same tick, so
+# the steering channel of a row already shows the wheel of the step before.
+# Echoing that channel is a near-perfect fit on its own: a cloned policy can
+# reach a tiny error by repeating the wheel it sees instead of reading the
+# road, and driven live that means it never steers. ``steering_lag`` shifts the
+# channel back by that many recorded steps, so the wheel in the observation is
+# history and the label is a command the policy has to work out from the scene.
+DEFAULT_STEERING_LAG = 1
+
+
+def _delayed_steering(arrays: dict, wheel_hist: list, lag: int) -> dict:
+    """Return ``arrays`` with its steering channel taken ``lag`` steps older.
+
+    ``wheel_hist`` holds the steering channel of the rows recorded so far in
+    the episode, newest last; the first ``lag`` rows have no history to draw on
+    and keep the wheel as read.
+    """
+    if lag <= 0 or "steering" not in arrays:
+        return arrays
+    raw = np.asarray(arrays["steering"], dtype=np.float32)
+    wheel_hist.append(raw)
+    if len(wheel_hist) > lag:
+        arrays["steering"] = wheel_hist[-1 - lag]
+    return arrays
+
+
 def _policy_fn(policy: Optional[Callable], action_space: gym.spaces.Space) -> Callable:
     """Wrap the many ways a policy can be given into ``fn(obs) -> action``."""
     if policy is None:
@@ -93,6 +121,33 @@ def _stack_poses(pose_hist, t):
     return bev_pos, bev_fwd, bev_left
 
 
+def _rig_of(env):
+    """The env's sensor rig, reached through the (possibly wrapped) env; None
+    for envs without one (the remote client, a route-less run)."""
+    return getattr(getattr(env, "unwrapped", env), "rig", None)
+
+
+def _route_geometry(env, info=None):
+    """The world-coordinate geometry of the route the episode is driven on
+    (``centerline`` / ``waypoints`` / ``gate_s``, see VehicleRig.route_geometry).
+
+    Read from the rig when the env has one; otherwise from the reset info, which
+    the game's host fills in for a remote env (the client has no rig of its own).
+    None when there is no route at all: planning failed, or a replay that was
+    handed in without one. Recorded once per episode, since the route is fixed
+    for it - the waypoints the model sees online are derived from this geometry
+    (see beamng_tech_env.wrappers.route_channels), so a dataset that carries it
+    can rebuild the route offline (see data.regenerate)."""
+    rig = _rig_of(env)
+    if rig is not None:
+        fn = getattr(rig, "route_geometry", None)
+        if fn is not None:
+            geometry = fn()
+            if geometry:
+                return geometry
+    return (info or {}).get("route_geometry")
+
+
 def _route_payload(episode):
     """The route geometry + pose arrays for an episode's npz payload: the
     world-coordinate route geometry (``route_centerline`` / ``route_waypoints``
@@ -125,16 +180,20 @@ class TrajectoryCollector:
     env_meta:
         Optional dict of global metadata (e.g. ``{"env_id": ...}``) embedded in
         each episode alongside the spaces.
+    steering_lag:
+        How many recorded steps the steering channel is delayed by (see
+        :func:`_delayed_steering`). ``0`` records the wheel as the env read it.
     """
 
     def __init__(self, env: gym.Env, out_dir, env_meta: Optional[dict] = None,
-                 replay_recorder=None):
+                 replay_recorder=None, steering_lag: int = DEFAULT_STEERING_LAG):
         self.env = env
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.observation_space = env.observation_space
         self.action_space = env.action_space
         self.env_meta = dict(env_meta or {})
+        self.steering_lag = steering_lag
         # optional BeamNGReplayRecorder (or anything with start/stop) that
         # captures the game's native .rpl replay in lock-step with each episode
         self._replay_recorder = replay_recorder
@@ -182,9 +241,11 @@ class TrajectoryCollector:
         action and the applied action is taken from
         ``info["applied_action"]`` (the env reads it back from the game).
         ``options`` is passed through to ``env.reset`` (e.g. the replay env's
-        per-episode ``{"replay": path}``). ``replay`` names the source ``.rpl``
-        for the episode meta when no replay recorder is attached (the replay
-        env plays an existing replay rather than recording a new one).
+        per-episode ``{"replay": path}``, or ``{"fresh_spawn": True}`` to start
+        at a new spawn point instead of the checkpoint/resume pose). ``replay``
+        names the source ``.rpl`` for the episode meta when no replay recorder
+        is attached (the replay env plays an existing replay rather than
+        recording a new one).
         """
         episode_index = self._episode_index
         # reset first so the game (and its beamng connection) is ready; the
@@ -196,19 +257,17 @@ class TrajectoryCollector:
         if render:
             self.env.render()
 
-        # The route's world-coordinate geometry (centerline + waypoints),
-        # recorded once per episode: the route is fixed for the episode, so the
-        # offline video can place it in the BEV from the per-step pose (see
-        # _save_episode). The rig is reached through the (possibly wrapped)
-        # env; None for envs without a route (the replay env, a route-less run).
-        rig = getattr(getattr(self.env, "unwrapped", self.env), "rig", None)
-        route_geometry = None
-        if rig is not None:
-            fn = getattr(rig, "route_geometry", None)
-            if fn is not None:
-                route_geometry = fn()
+        # The route the episode is driven on (its centerline, waypoints and gate
+        # arc lengths), recorded once per episode: the route is fixed for the
+        # episode, so the offline video can place it in the BEV from the
+        # per-step pose and the offline regeneration can rebuild the route the
+        # model saw online (see _save_episode / data.regenerate). None when the
+        # env has no route (route planning failed, a route-less replay).
+        rig = _rig_of(self.env)
+        route_geometry = _route_geometry(self.env, info)
 
         obs_hist = []
+        wheel_hist: list = []  # the steering channel as read, per recorded step
         action_hist = []
         reward_hist = []
         terminated_hist = []
@@ -242,7 +301,8 @@ class TrajectoryCollector:
             else:
                 action = policy_fn(obs)
                 next_obs, reward, terminated, truncated, step_info = self.env.step(action)
-            obs_hist.append(_obs_to_arrays(obs))
+            obs_hist.append(_delayed_steering(_obs_to_arrays(obs), wheel_hist,
+                                             self.steering_lag))
             pose_hist.append(pose)
             progress_hist.append(progress)
             action_hist.append(np.array(action))
@@ -302,7 +362,8 @@ class TrajectoryCollector:
     def collect_episodes(self, n_episodes: int, policy=None,
                          max_steps: int = 10_000, render: bool = False,
                          verbose: bool = True,
-                         max_duration: Optional[float] = None) -> list:
+                         max_duration: Optional[float] = None,
+                         fresh_spawn: bool = True) -> list:
         """Collect episodes and save each. Returns per-episode stats.
 
         ``policy`` may be ``None`` (random actions), a Stable-Baselines3
@@ -315,6 +376,10 @@ class TrajectoryCollector:
         ``max_duration`` stops collection after that many seconds of
         wall-clock time (the in-progress episode is discarded); when both
         limits are given, whichever is reached first wins.
+        ``fresh_spawn`` (default True) starts every episode at a new spawn
+        point instead of continuing from where the previous one ended (the
+        checkpoint or the human resume pose), so recorded episodes are
+        independent; training keeps the resume.
         """
         human = (policy in ("human", "ai"))
         policy_fn = None if human else _policy_fn(policy, self.action_space)
@@ -325,7 +390,8 @@ class TrajectoryCollector:
             while True:
                 i += 1
                 result = self.collect_episode(policy_fn, max_steps=max_steps,
-                                              render=render, human=human)
+                                              render=render, human=human,
+                                              options={"fresh_spawn": fresh_spawn})
                 stats.append(result)
                 if verbose:
                     tag = "term" if result["terminated"] else "trunc"
@@ -360,16 +426,18 @@ class TrajectoryRecorder(gym.ObservationWrapper):
     """
 
     def __init__(self, env: gym.Env, out_dir, env_meta: Optional[dict] = None,
-                 replay_recorder=None):
+                 replay_recorder=None, steering_lag: int = DEFAULT_STEERING_LAG):
         super().__init__(env)
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.env_meta = dict(env_meta or {})
+        self.steering_lag = steering_lag
         self._replay_recorder = replay_recorder
         self._replay_name = None
         self._spawn = ""
         self._episode_index = len(list(self.out_dir.glob("episode_*.npz")))
         self._last_obs = None
+        self._wheel_hist: list = []  # the steering channel as read, per step
         self._route_geometry = None
         self._buf = self._new_buffer()
 
@@ -378,15 +446,21 @@ class TrajectoryRecorder(gym.ObservationWrapper):
                 "truncated": [], "info": [], "pose": [], "progress": []}
 
     def _rig(self):
-        # the env's rig, reached through the (possibly wrapped) env; None for
-        # envs without one (the replay env, a route-less run)
-        return getattr(getattr(self.env, "unwrapped", self.env), "rig", None)
+        return _rig_of(self.env)
 
     def observation(self, observation):
-        # pass-through: we record but do not transform the observation
+        # the steering channel is written ``steering_lag`` steps older than the
+        # tick it was read from (see _delayed_steering); everything else is
+        # recorded as the env produced it
+        if isinstance(observation, dict):
+            return _delayed_steering(dict(observation), self._wheel_hist,
+                                     self.steering_lag)
         return observation
 
     def reset(self, *, seed=None, options=None):
+        # cleared before the reset so the starting observation is the first
+        # entry of the steering history
+        self._wheel_hist = []
         obs, info = super().reset(seed=seed, options=options)
         self._last_obs = obs
         self._buf = self._new_buffer()
@@ -394,12 +468,7 @@ class TrajectoryRecorder(gym.ObservationWrapper):
         self._spawn = info.get("spawn", "")
         # the route's world-coordinate geometry, recorded once per episode
         # (see TrajectoryCollector.collect_episode)
-        self._route_geometry = None
-        rig = self._rig()
-        if rig is not None:
-            fn = getattr(rig, "route_geometry", None)
-            if fn is not None:
-                self._route_geometry = fn()
+        self._route_geometry = _route_geometry(self.env, info)
         if self._replay_recorder is not None:
             self._replay_name = self._replay_recorder.start(self._episode_index)
         return obs, info
@@ -462,6 +531,7 @@ class TrajectoryRecorder(gym.ObservationWrapper):
             "replay": np.array(self._replay_name or ""),
             "spawn": np.array(self._spawn),
             "timestamp": np.array(datetime.now(timezone.utc).isoformat()),
+            "steering_lag": np.int32(self.steering_lag),
         }
         path = self.out_dir / f"episode_{self._episode_index:06d}.npz"
         self._episode_index += 1

@@ -21,6 +21,11 @@ choice:
 Replays are recorded in ``--human`` and ``--ai`` modes only (``--no-replay``
 to skip).
 
+Every recorded episode starts at a fresh spawn point: collection ignores the
+checkpoint / human resume pose that keeps training going after a crash, so the
+episodes in a dataset are independent. ``--drive`` is the exception - it picks
+up where the previous episode ended.
+
 Examples::
 
     # 20 random episodes, no replay
@@ -51,27 +56,25 @@ Examples::
     # drive it yourself with the live debug window (no collection, no replay)
     python -m data.collect --drive --debug
 
-The local packages must be importable (``pip install -e src/env/gymnasium
--e src/data``) and, for ``--play`` / ``--drive`` / a real run, the game must be
-launchable (BNG_HOME set).
+Run these from the repo root with uv (``uv sync`` installs this package and
+the env package editable) and, for ``--play`` / ``--drive`` / a real run, the
+game must be launchable (BNG_HOME set).
 """
 import argparse
 import sys
 from pathlib import Path
 
 import gymnasium as gym
+from beamng_tech_env.core.constants import DEFAULT_LEVEL
 
-from data.collector import TrajectoryCollector
+from data.collector import DEFAULT_STEERING_LAG, TrajectoryCollector
 from data.dataset import resolve_dataset
 from data.replay import BeamNGReplayRecorder
 
+# the algorithms this project trains with (the same set as train.py --algo)
 _ALGOS = {
     "ppo": ("stable_baselines3", "PPO"),
-    "a2c": ("stable_baselines3", "A2C"),
-    "ddpg": ("stable_baselines3", "DDPG"),
     "td3": ("stable_baselines3", "TD3"),
-    "sac": ("stable_baselines3", "SAC"),
-    "dqn": ("stable_baselines3", "DQN"),
 }
 
 
@@ -99,7 +102,8 @@ def _normalize_replay_path(path: str) -> str:
 def _play_replay(args) -> None:
     """Launch the game and play back a recorded replay, then wait for Ctrl+C."""
     import time
-    env = gym.make(args.env, render_mode="human")
+    env = gym.make(args.env, render_mode="human",
+                   level=args.level)
     try:
         env.reset()
         beamng = env.unwrapped.beamng
@@ -129,7 +133,7 @@ def _drive(args) -> None:
     """
     import numpy as np
     env = gym.make(args.env, render_mode="human" if args.render else None,
-                   human_mode=True)
+                   human_mode=True, level=args.level)
     if args.debug:
         # the display thread gets every frame the driver sees; the step loop
         # only pays for a non-blocking queue put (see debug.py)
@@ -152,6 +156,9 @@ def _drive(args) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--env", default="beamng_tech_env/BeamNGTech-v0.39")
+    parser.add_argument("--level", default=DEFAULT_LEVEL,
+                        help="the BeamNG.tech level to drive on "
+                             f"(default: {DEFAULT_LEVEL})")
     parser.add_argument("--out", default=None,
                         help="dataset output directory, or the data root "
                              "(e.g. data/) to auto-resolve the dataset (prefers "
@@ -210,6 +217,12 @@ def main(argv=None) -> None:
                         help="show a live cv2 debug window (BEV + beams + road "
                              "centerline + telemetry); used with --drive")
     parser.add_argument("--render", action="store_true")
+    parser.add_argument("--steering-lag", type=int, default=DEFAULT_STEERING_LAG,
+                       help="how many recorded steps the steering observation is "
+                            "delayed by (default 1): the wheel the driver holds at "
+                            "a step is that step's own action, so recording it "
+                            "straight makes echoing the wheel a complete policy. "
+                            "0 records the wheel as the env read it")
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args(argv)
 
@@ -248,7 +261,8 @@ def main(argv=None) -> None:
                    human_mode=args.human,
                    ai_mode=(args.ai_mode if args.ai else False),
                    ai_speed=args.ai_speed,
-                   ai_aggression=args.ai_aggression)
+                   ai_aggression=args.ai_aggression,
+                   level=args.level)
     # the route channels (next/attack/turns) are part of the default
     # observation, so the collected episodes carry them
     from beamng_tech_env.wrappers import RouteObsWrapper
@@ -266,7 +280,8 @@ def main(argv=None) -> None:
                                       prefix=args.replay_prefix)
         print(f"[collect] native replay recording enabled (prefix={args.replay_prefix!r})")
 
-    collector = TrajectoryCollector(env, out_dir=out_dir, replay_recorder=replay)
+    collector = TrajectoryCollector(env, out_dir=out_dir, replay_recorder=replay,
+                                    steering_lag=args.steering_lag)
     try:
         stats = collector.collect_episodes(n_episodes=n_episodes, policy=policy,
                                            max_steps=args.max_steps, render=args.render,
