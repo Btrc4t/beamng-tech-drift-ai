@@ -96,15 +96,19 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-
-from data.dataset import episode_path, episode_paths, resolve_dataset
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     BEV_N,
+    DEFAULT_LEVEL,
     LIDAR_MAX_DIST,
+    STEERING_AXES,
     gear_to_action,
 )
+from beamng_tech_env.core.roads import Route
 from beamng_tech_env.core.rpl import game_save_dir
+
+from data.collector import _route_payload
+from data.dataset import episode_path, episode_paths, resolve_dataset
 
 # physics tick rate (matches the env); one step = 1/FPS seconds of sim time
 FPS = 20
@@ -170,6 +174,25 @@ def _load_episode(path):
         }
 
 
+def _route_arrays(ep):
+    """The episode's recorded route as npz arrays, in the layout the collector
+    writes (see data.collector._route_payload): the world-coordinate geometry
+    plus the per-step BEV pose and route progress.
+
+    Written back by _save_episode so curating an episode never drops the route:
+    the route channels the model saw online are derived from this geometry, and
+    the offline video renders the route from it."""
+    route = ep.get("route") or {}
+    return _route_payload({
+        "route_geometry": {k: route.get(k)
+                           for k in ("centerline", "waypoints", "gate_s")},
+        "bev_pos": route.get("bev_pos"),
+        "bev_fwd": route.get("bev_fwd"),
+        "bev_left": route.get("bev_left"),
+        "route_progress": route.get("progress"),
+    })
+
+
 def _save_episode(path, ep):
     """Write an episode dict back to ``path`` in the collector's layout."""
     payload = {f"obs_{k}": v for k, v in ep["obs"].items()}
@@ -182,6 +205,7 @@ def _save_episode(path, ep):
     })
     for k, v in ep["meta"].items():
         payload[k] = v if isinstance(v, np.ndarray) else np.array(v)
+    payload.update(_route_arrays(ep))
     np.savez_compressed(path, **payload)
 
 
@@ -224,6 +248,18 @@ def cmd_collect_replays(args):
     print(f"[curate] copied {copied} replays -> {dest} ({missing} missing)")
 
 
+def _truncate_route(ep, sl):
+    """Slice the per-step route arrays (the BEV pose and the route progress) the
+    same way the episode was cut; the geometry arrays are not per-step, so they
+    stay whole."""
+    route = ep.get("route")
+    if not route:
+        return
+    for k in ("bev_pos", "bev_fwd", "bev_left", "progress"):
+        if route.get(k) is not None:
+            route[k] = route[k][sl]
+
+
 def _truncate_at(ep, cut):
     """Cut an episode at step ``cut`` and mark the new end as truncated."""
     for k in ep["obs"]:
@@ -233,6 +269,7 @@ def _truncate_at(ep, cut):
     ep["info"] = ep["info"][:cut]
     ep["terminated"] = ep["terminated"][:cut].copy()
     ep["truncated"] = ep["truncated"][:cut].copy()
+    _truncate_route(ep, slice(0, cut))
     ep["terminated"][-1] = False   # cut before any termination
     ep["truncated"][-1] = True     # ...and mark the new end as truncated
     ep["meta"]["ep_length"] = np.int32(cut)
@@ -253,6 +290,7 @@ def _truncate_start_at(ep, start):
     ep["info"] = ep["info"][start:]
     ep["terminated"] = ep["terminated"][start:].copy()
     ep["truncated"] = ep["truncated"][start:].copy()
+    _truncate_route(ep, slice(start, None))
     ep["meta"]["ep_length"] = np.int32(len(ep["reward"]))
     ep["meta"]["ep_reward"] = np.float32(float(np.sum(ep["reward"])))
 
@@ -745,7 +783,6 @@ def _render_chunk(args):
     """
     start, end, data, width, trace_vals, route = args
     import cv2
-
     from beamng_tech_env import debug
     from beamng_tech_env.core.constants import (
         NEXT_DELTA_MAX,
@@ -895,6 +932,7 @@ def cmd_play(args):
     drives the car in real time, and the command exits (closing the game) when
     the replay ends."""
     from beamng_tech_env.envs.replay_env import BeamNGReplayEnv
+
     from data.regenerate import _game_relative
 
     rpl = _resolve_play_replay(args)
