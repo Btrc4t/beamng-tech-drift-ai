@@ -18,6 +18,10 @@ embedded). This tool operates on that directory:
   steps (default 1) before its first gear shift: the driver's 0-9 s of sitting
   in neutral at spawn is removed, so the shift is the episode's first action.
   Episodes whose gear never changes are skipped.
+- **truncate-off-route** cuts each episode at the first step whose pose leaves
+  its recorded route - no perpendicular through the pose meets the centerline -
+  the same cut the env makes live, since driving that has left the route is no
+  longer the episode the dataset was meant to contain.
 - **delete-damage** removes episodes that took any damage.
 - **delete-short** removes episodes shorter than a given number of seconds.
 - **split** splits the dataset into ``train/`` and ``validation/``
@@ -68,6 +72,9 @@ Run it from ``src/`` (so the ``data`` package is importable)::
 
     # drop the leading idle so each episode starts 1 step before the first shift
     python -m data.curate truncate-start --data data --lead 1
+
+    # cut every episode where the car leaves its route
+    python -m data.curate truncate-off-route --data data --dry-run
 
     # drop episodes shorter than 10 s
     python -m data.curate delete-short --data data --min-seconds 10
@@ -390,6 +397,71 @@ def cmd_truncate_start(args):
               f"losing {steps_lost} of {total_steps} steps ({pct:.1f}%)")
     else:
         print(f"[curate] truncated {truncated}, skipped {skipped} episode(s)")
+
+
+def _first_step_off_route(ep):
+    """The first step whose pose leaves the episode's recorded route, or None
+    when the episode stays on it (or has no route / recorded poses to check).
+
+    A pose is off the route when no line through it perpendicular to the
+    centerline meets the route - the car is past either end of it, or further
+    from it than ROUTE_PROGRESS_MAX_DIST (see Route.progress_on_route), the same
+    test the reward and the env's truncation use."""
+    geo = ep.get("route") or {}
+    centerline = geo.get("centerline")
+    poses = geo.get("bev_pos")
+    if centerline is None or centerline.shape[0] < 2 or poses is None:
+        return None
+    route = Route.from_geometry(None, centerline, geo.get("waypoints"),
+                                geo.get("gate_s"))
+    # the search is anchored on the previous step's progress, so a route that
+    # passes close to a part of itself further along does not put the car on
+    # that part (see Route.progress_on_route's near_s)
+    near_s = 0.0
+    for i, pos in enumerate(poses[:len(ep["reward"])]):
+        strict = route.progress_on_route(pos, near_s=near_s)
+        if not np.isfinite(strict):
+            return i
+        near_s = strict
+    return None
+
+
+def cmd_truncate_off_route(args):
+    """Cut each episode at the first step that leaves its recorded route: the
+    driving after that is not driving the route the episode was given."""
+    truncated = deleted = skipped = steps_lost = total_steps = 0
+    for path in _episode_files(resolve_dataset(args.data)):
+        ep = _load_episode(path)
+        T = len(ep["reward"])
+        total_steps += T
+        cut = _first_step_off_route(ep)
+        if cut is None:
+            skipped += 1
+            continue
+        if cut < args.min_keep:
+            if args.dry_run:
+                print(f"[curate] would delete {path.name} ({T} steps): leaves the "
+                      f"route at step {cut} < min_keep {args.min_keep}")
+            else:
+                path.unlink()
+            deleted += 1
+            steps_lost += T
+            continue
+        if args.dry_run:
+            print(f"[curate] would truncate {path.name}: {T} -> {cut} steps "
+                  f"(leaves the route at {cut}, {cut / FPS:.1f} s in)")
+            truncated += 1
+            steps_lost += T - cut
+            continue
+        _truncate_at(ep, cut)
+        _save_episode(path, ep)
+        truncated += 1
+        steps_lost += T - cut
+    pct = 100.0 * steps_lost / total_steps if total_steps else 0.0
+    print(f"[curate] {'would ' if args.dry_run else ''}truncate {truncated}, "
+          f"{'would ' if args.dry_run else ''}delete {deleted}, "
+          f"skip {skipped} episode(s), "
+          f"losing {steps_lost} of {total_steps} steps ({pct:.1f}%)")
 
 
 def cmd_delete_damage(args):
@@ -1011,6 +1083,15 @@ def main(argv=None) -> None:
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_truncate_start)
 
+    p = sub.add_parser("truncate-off-route",
+                       help="cut each episode at the first step whose pose leaves "
+                            "its recorded route")
+    add_data(p)
+    p.add_argument("--min-keep", type=int, default=20,
+                   help="if truncation leaves fewer steps than this, delete instead")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_truncate_off_route)
+
     p = sub.add_parser("delete-damage", help="delete episodes that took damage")
     add_data(p)
     p.add_argument("--threshold", type=float, default=DEFAULT_DAMAGE_THRESHOLD,
@@ -1105,9 +1186,9 @@ def main(argv=None) -> None:
     p.add_argument("--replay", default=None,
                    help="a .rpl file to play directly (instead of "
                         "--data/--episode)")
-    p.add_argument("--level", default="west_coast_usa",
+    p.add_argument("--level", default=DEFAULT_LEVEL,
                    help="the level the replay was recorded on "
-                        "(default: west_coast_usa)")
+                        f"(default: {DEFAULT_LEVEL})")
     p.set_defaults(func=cmd_play)
 
     args = parser.parse_args(argv)

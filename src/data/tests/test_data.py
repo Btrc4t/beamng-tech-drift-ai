@@ -628,6 +628,83 @@ def test_curate_list(tiny_env, tmp_path, capsys):
     assert "no such episode" in out
 
 
+def test_curate_truncate_off_route(tmp_path, capsys):
+    """Cut each episode where its recorded poses leave the route: the driving
+    after that is not driving the route the episode was generated for."""
+    from data import curate
+    from data.curate import main as curate_main
+
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    T = 30
+    centerline = np.array([(5.0 * i, 0.0, 0.0) for i in range(21)], np.float32)
+
+    def write(name, poses):
+        np.savez(ds / name,
+                 obs_rpm=np.zeros((T, 1), np.float32),
+                 action=np.zeros((T, 7), np.float32),
+                 reward=np.ones(T, np.float32),
+                 terminated=np.zeros(T, bool),
+                 truncated=np.zeros(T, bool),
+                 info=np.array([{} for _ in range(T)], dtype=object),
+                 ep_length=np.int32(T),
+                 ep_reward=np.float32(T),
+                 ep_terminated=np.bool_(False),
+                 ep_truncated=np.bool_(False),
+                 route_centerline=centerline,
+                 bev_pos=np.asarray(poses, np.float32),
+                 bev_fwd=np.tile([1.0, 0.0, 0.0], (T, 1)),
+                 bev_left=np.tile([0.0, 1.0, 0.0], (T, 1)),
+                 route_progress=np.arange(T, dtype=np.float32))
+
+    stays_on = [[2.0 * i, 0.5, 0.0] for i in range(T)]
+    leaves_at_24 = [[2.0 * i, 0.5, 0.0] for i in range(T)]
+    for i in range(24, T):
+        leaves_at_24[i][1] = 40.0
+    leaves_at_3 = [[2.0 * i, 0.5, 0.0] for i in range(T)]
+    for i in range(3, T):
+        leaves_at_3[i][1] = 40.0
+    write("episode_000000.npz", stays_on)
+    write("episode_000001.npz", leaves_at_24)
+    write("episode_000002.npz", leaves_at_3)
+
+    curate_main(["truncate-off-route", "--data", str(ds), "--dry-run"])
+    out = capsys.readouterr().out
+    assert "would truncate episode_000001.npz: 30 -> 24 steps" in out
+    assert "would delete episode_000002.npz" in out
+    assert "episode_000000.npz" not in out
+
+    curate_main(["truncate-off-route", "--data", str(ds)])
+    out = capsys.readouterr().out
+    assert "truncate 1, delete 1, skip 1 episode(s)" in out
+
+    ep = curate._load_episode(ds / "episode_000001.npz")
+    assert len(ep["reward"]) == 24
+    assert bool(ep["truncated"][-1])
+    assert not bool(ep["terminated"][-1])
+    assert ep["meta"]["ep_length"] == 24
+    assert len(ep["route"]["bev_pos"]) == 24
+
+    untouched = curate._load_episode(ds / "episode_000000.npz")
+    assert len(untouched["reward"]) == T
+    assert not (ds / "episode_000002.npz").exists()
+
+    # an episode with no recorded route is left alone
+    ds2 = tmp_path / "ds2"
+    ds2.mkdir()
+    np.savez(ds2 / "episode_000000.npz",
+             obs_rpm=np.zeros((T, 1), np.float32),
+             action=np.zeros((T, 7), np.float32),
+             reward=np.ones(T, np.float32),
+             terminated=np.zeros(T, bool),
+             truncated=np.zeros(T, bool),
+             info=np.array([{} for _ in range(T)], dtype=object),
+             ep_length=np.int32(T))
+    curate_main(["truncate-off-route", "--data", str(ds2)])
+    out = capsys.readouterr().out
+    assert "truncate 0, delete 0, skip 1 episode(s)" in out
+
+
 def _inject_damage(path, step, amount=1.0):
     """Mark one step of an episode as taking damage (via info reward_components)."""
     from data import curate
@@ -673,8 +750,8 @@ def test_curate_truncate_damage(tiny_env, tmp_path, capsys):
     assert not ep["terminated"].any()
     assert ep["truncated"][-1] and not ep["truncated"][:-1].any()
     assert int(ep["meta"]["ep_length"]) == 4
-    assert ep["meta"]["ep_terminated"] == False
-    assert ep["meta"]["ep_truncated"] == True
+    assert not ep["meta"]["ep_terminated"]
+    assert ep["meta"]["ep_truncated"]
     assert float(ep["meta"]["ep_reward"]) == pytest.approx(float(ep["reward"].sum()))
 
     untouched = curate._load_episode(ds / "episode_000002.npz")
@@ -755,6 +832,51 @@ def test_curate_truncate_start(tiny_env, tmp_path, capsys):
     curate_main(["truncate-start", "--data", str(ds), "--lead", "1", "--dry-run"])
     out = capsys.readouterr().out
     assert "would truncate 0, skip 1 episode(s)" in out
+
+
+def test_curate_keeps_the_route(tiny_env, tmp_path, capsys):
+    """The route an episode recorded survives curating: the geometry is written
+    back and the per-step route arrays are cut along with the episode, so the
+    route the offline video renders matches the steps that remain."""
+    from data import curate
+    from data.curate import main as curate_main
+
+    ds = tmp_path / "ds"
+    TrajectoryCollector(tiny_env, out_dir=ds).collect_episodes(
+        n_episodes=1, policy=None, max_steps=8, verbose=False)
+    T = 8
+    ep = curate._load_episode(ds / "episode_000000.npz")
+    # the stand-in env has no rig, so there is no route to record
+    assert ep["route"]["centerline"] is None
+    ep["route"] = {
+        "centerline": np.array([[x, 0.0, 0.0] for x in range(0, 101, 10)],
+                               np.float32),
+        "waypoints": np.array([[0.0, 0.0, 0.0], [50.0, 0.0, 0.0],
+                               [100.0, 0.0, 0.0]], np.float32),
+        "gate_s": np.array([0.0, 50.0, 100.0], np.float32),
+        "bev_pos": np.tile([1.0, 2.0, 3.0], (T, 1)).astype(np.float32),
+        "bev_fwd": np.tile([1.0, 0.0, 0.0], (T, 1)).astype(np.float32),
+        "bev_left": np.tile([0.0, 1.0, 0.0], (T, 1)).astype(np.float32),
+        "progress": np.arange(T, dtype=np.float32),
+    }
+    curate._save_episode(ds / "episode_000000.npz", ep)
+    with np.load(ds / "episode_000000.npz", allow_pickle=True) as d:
+        for key in ("route_centerline", "route_waypoints", "route_gate_s",
+                    "bev_pos", "bev_fwd", "bev_left", "route_progress"):
+            assert key in d.files
+        np.testing.assert_array_equal(d["route_progress"],
+                                      ep["route"]["progress"])
+
+    # cutting the episode cuts the per-step route arrays with it, while the
+    # world-coordinate geometry stays whole
+    curate_main(["truncate-start", "--data", str(ds), "--lead", "1"])
+    out = capsys.readouterr().out
+    assert "truncated 1, skipped 0 episode(s)" in out
+    cut = curate._load_episode(ds / "episode_000000.npz")
+    assert len(cut["reward"]) == 6
+    assert cut["route"]["progress"].tolist() == [2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    assert cut["route"]["bev_pos"].shape == (6, 3)
+    assert np.allclose(cut["route"]["centerline"], ep["route"]["centerline"])
 
 def test_find_pairs_from_dataset(tmp_path, monkeypatch, capsys):
     """A dataset directory yields the replays its episodes reference, in
