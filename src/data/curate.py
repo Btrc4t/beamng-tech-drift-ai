@@ -648,6 +648,7 @@ _SPAWN_DEFAULTS = {
     "is_shifting": 0.0,
     "gear": 1.0 / (MAX_GEAR + 1),  # neutral
     "ffb": 0.0,
+    "steering": 0.0,
 }
 
 
@@ -682,6 +683,7 @@ def _tb_spawn_obs(bev_event, scalars, space_obs):
         "is_shifting": np.array([val("episode_start/is_shifting", d["is_shifting"])], np.float32),
         "gear":        np.array([val("episode_start/gear", d["gear"])], np.float32),
         "ffb":         np.array([val("episode_start/ffb", d["ffb"])], np.float32),
+        "steering":    np.array([val("episode_start/steering", d["steering"])], np.float32),
         "bev":         bev,
     }
     for key, size in (("next", 3), ("attack", 1), ("turns", 3)):
@@ -741,9 +743,11 @@ def cmd_synthetic(args):
     """Create synthetic launch transitions from the newest TB spawn observations.
 
     Each transition pairs a real spawn observation with a launch action that
-    engages a gear (``--first-gear-prob`` chance of 1st gear, else reverse) and
-    applies ``--throttle``. This teaches the policy to shift out of neutral on
-    the first observation, where the recorded data is sparse and weak."""
+    engages a gear (``--first-gear-prob`` chance of 1st gear, else reverse) with
+    ``--throttle`` as that gear's value - the gear channel is the throttle, so
+    the two are one and the same action. This teaches the policy to shift out of
+    neutral on the first observation, where the recorded data is sparse and
+    weak."""
     data_dir = resolve_dataset(args.data)
     # the synthetic launch folder lives at the data root, as a sibling of the
     # datasets (e.g. data/synthetic, not data/human/synthetic)
@@ -764,9 +768,12 @@ def cmd_synthetic(args):
     for obs in spawns:
         base_rpm = float(np.asarray(obs["rpm"]).ravel()[0])
         for rep in range(1, args.repeat + 1):
-            gear = (gear_to_action(1) if rng.random() < args.first_gear_prob
-                    else gear_to_action(-1))
-            action = np.concatenate([[0.0, args.throttle, 0.0], gear]).astype(np.float32)
+            throttle = float(np.clip(args.throttle, 0.0, 1.0))
+            gear = (gear_to_action(1, throttle) if rng.random() < args.first_gear_prob
+                    else gear_to_action(-1, throttle))
+            action = np.concatenate(
+                [np.zeros(STEERING_AXES), [0.0, 0.0], gear]
+            ).astype(np.float32)
             # sweep the launch RPM across the repetitions (rep 1 is the spawn's
             # idle RPM, each later rep adds rpm_range/repeat) and add random
             # noise so no two episodes share an exact RPM
