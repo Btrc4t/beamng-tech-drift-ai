@@ -10,9 +10,11 @@ Two modes:
   damage) are reused from the original episode. The ``bev`` channel is the corrected
   LiDAR: the original episode's LiDAR BEV, corrected against the road
   network (a bare ``.rpl`` has no LiDAR returns, so there the road BEV is
-  the LiDAR: road surface = road level, off-road = obstacle). The route
-  channels (next/attack/turns) are neutral (zero): the ``.rpl`` doesn't
-  record the route. The
+  the LiDAR: road surface = road level, off-road = obstacle). The route is the
+  one a live pass recorded with the episode (its centerline and gates, rebuilt
+  verbatim), so the route channels (next/attack/turns) and the route-based part
+  of the reward are the real ones; an episode with no recorded route reads
+  neutral. The
   episode's step grid (20 Hz) is kept; the ``.rpl`` is aligned to it first,
   since a curated episode may start part-way into its ``.rpl`` (the leading
   idle is truncated away). The game is used once, only to fetch the road
@@ -21,7 +23,12 @@ Two modes:
   :class:`~beamng_tech_env.envs.replay_env.BeamNGReplayEnv` (which sources
   the pose/electrics from the ``.rpl`` and reads the LiDAR BEV live) and
   records the regenerated observation/action/reward with the
-  :class:`~data.collector.TrajectoryCollector`. The FFB is reused from the
+  :class:`~data.collector.TrajectoryCollector`. This is also where the route is
+  generated: the replay env plans it with the game's own pathfinding between the
+  replay's first and last pose, splitting a leg wherever the driving leaves it
+  (see :func:`beamng_tech_env.core.roads.recording_route`), and the collector
+  saves that geometry with the episode - a recording no planned route matches
+  within ROUTE_DIVERGENCE_MAX gets no route at all. The FFB is reused from the
   source episode, as in offline mode: the replayed vehicle is a clone the
   game's hydros module doesn't drive, so the live read is always 0.
 
@@ -46,6 +53,7 @@ other sessions.
 The output directory is appended to (episode indices continue past any
 existing ``episode_*.npz``), so re-running after an interruption resumes.
 """
+
 import argparse
 import pickle
 import shutil
@@ -53,16 +61,18 @@ import sys
 from pathlib import Path
 
 import numpy as np
-
 from beamng_tech_env.core.array import to_cpu
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ANGLE_MAX,
     BEV_N,
+    DEFAULT_LEVEL,
     DEFAULT_STEERING_WHEEL_LOCK,
     MAX_GEAR,
     TICK_DT,
     gear_to_action,
+    steering_action_from_position,
+    wheel_position_deg,
 )
 from beamng_tech_env.core.obs import (
     bev_rotation_angle,
@@ -72,17 +82,24 @@ from beamng_tech_env.core.obs import (
     state_snapshot,
 )
 from beamng_tech_env.core.reward import compute_reward
-from beamng_tech_env.core.rpl import RplTrajectory, game_save_dir, quat_to_axes
 from beamng_tech_env.core.roads import (
     Navigraph,
+    Route,
     car_grid_axes,
 )
-from data.collector import TrajectoryCollector
+from beamng_tech_env.core.rpl import RplTrajectory, game_save_dir, quat_to_axes
+from beamng_tech_env.wrappers import (
+    beam_traced_bev,
+    neutral_route_obs,
+    route_channels,
+)
+
+from data.collector import DEFAULT_STEERING_LAG, TrajectoryCollector, _route_payload, _stack_poses
 from data.curate import _load_episode
 from data.dataset import episode_paths
 
 ENV_ID = "beamng_tech_env/BeamNGReplay-v0.39"
-LEVEL = "west_coast_usa"
+LEVEL = DEFAULT_LEVEL
 # a .rpl is only trusted for an episode when the alignment is this good
 ALIGN_MIN_CORR = 0.9
 
@@ -145,8 +162,8 @@ def _episode_index(path) -> int | None:
     the name doesn't match (e.g. a bare ``.rpl`` has no source episode)."""
     stem = Path(path).stem
     prefix = "episode_"
-    if stem.startswith(prefix) and stem[len(prefix):].isdigit():
-        return int(stem[len(prefix):])
+    if stem.startswith(prefix) and stem[len(prefix) :].isdigit():
+        return int(stem[len(prefix) :])
     return None
 
 
@@ -196,20 +213,42 @@ def _resample_rpl(rpl, times):
     electrics come from the nearest frame. Returns ``(states, electrics)``
     where ``states`` is a list of State-sensor-shaped dicts (pos/vel/dir/up/
     time) and ``electrics`` a list of the raw recorded dicts (or None)."""
-    pos = np.stack([np.interp(times, rpl.t, rpl.pos[:, k]) for k in range(3)],
-                   axis=1)
-    vel = np.stack([np.interp(times, rpl.t, rpl.vel[:, k]) for k in range(3)],
-                   axis=1)
+    pos = np.stack([np.interp(times, rpl.t, rpl.pos[:, k]) for k in range(3)], axis=1)
+    vel = np.stack([np.interp(times, rpl.t, rpl.vel[:, k]) for k in range(3)], axis=1)
     idx = np.clip(np.searchsorted(rpl.t, times), 0, len(rpl.t) - 1)
     states = []
     for i in range(len(times)):
         fwd, _left, up = quat_to_axes(rpl.quat[idx[i]])
-        states.append({"pos": pos[i], "vel": vel[i], "dir": fwd, "up": up,
-                       "time": float(times[i])})
+        states.append({"pos": pos[i], "vel": vel[i], "dir": fwd, "up": up, "time": float(times[i])})
     return states, [rpl.electrics[i] for i in idx]
 
 
-def _regenerate_offline(ep, rpl, navigraph):
+def _route_from_geometry(geometry):
+    """The route as it was recorded: rebuilt from the geometry the collector
+    saved with an episode (``centerline`` / ``waypoints`` / ``gate_s``), or None
+    when there is none.
+
+    Routes are generated by the live pass (``--lidar``), where the replay env
+    plans them with the game (see
+    :func:`beamng_tech_env.core.roads.recording_route`); offline regeneration
+    only carries over the route an episode already has, so it stays route-aware
+    without needing the game.
+    """
+    if geometry is None:
+        return None
+    centerline = geometry.get("centerline")
+    if centerline is None or len(centerline) < 2:
+        return None
+    try:
+        return Route.from_geometry(None, centerline,
+                                   geometry.get("waypoints"),
+                                   geometry.get("gate_s"))
+    except Exception as exc:
+        print(f"[regenerate] could not rebuild the route: {exc}")
+        return None
+
+
+def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
     """Rebuild one episode offline from its ``.rpl``. ``ep`` is a loaded
     episode (the :func:`data.curate._load_episode` layout) or None (a bare
     ``.rpl`` with no original episode to reuse); ``rpl`` its RplTrajectory;
@@ -224,36 +263,62 @@ def _regenerate_offline(ep, rpl, navigraph):
     corrected against the road network (its step i is the same physics tick
     as this one), or - for a bare ``.rpl`` with no LiDAR - synthesized from
     the road BEV (road surface = road level, off-road = obstacle), the same
-    convention the env's corrected LiDAR produces."""
+    convention the env's corrected LiDAR produces. The route is the one a live
+    pass recorded with the episode (the game plans it, see _run_live), so the
+    route channels, the route progress and the route-based part of the reward
+    are recomputed per step; an episode with no recorded route stays neutral.
+    The rebuilt episode is cut at the first pose that leaves the route (no
+    perpendicular through it meets the route, see Route.progress_on_route), the
+    same cut the live env makes."""
     obs_in = ep["obs"] if ep is not None else {}
-    bev_in = obs_in.get("bev")   # the original LiDAR BEV (T, 1, n, n) or None
+    bev_in = obs_in.get("bev")  # the original LiDAR BEV (T, 1, n, n) or None
     if ep is not None:
         T = len(ep["reward"])
-        air_ep = np.asarray(obs_in.get("airspeed", np.zeros(T))).reshape(-1) \
-            * AIRSPEED_MAX_KPH
+        air_ep = np.asarray(obs_in.get("airspeed", np.zeros(T))).reshape(-1) * AIRSPEED_MAX_KPH
     else:
         T = int(round(rpl.t[-1] / TICK_DT)) + 1
         air_ep = None
     # the .rpl's airspeed on the episode's 20 Hz grid, for the alignment
-    air_rpl = np.interp(np.arange(0, rpl.t[-1] + TICK_DT, TICK_DT),
-                        rpl.t, np.linalg.norm(rpl.vel, axis=1) * 3.6)
+    air_rpl = np.interp(
+        np.arange(0, rpl.t[-1] + TICK_DT, TICK_DT), rpl.t, np.linalg.norm(rpl.vel, axis=1) * 3.6
+    )
     if air_ep is None:
         offset, corr = 0.0, 1.0
     else:
         offset, corr = _align_episode(air_ep, air_rpl)
         if offset is None or corr < ALIGN_MIN_CORR:
-            print(f"[regenerate] no reliable .rpl alignment (corr {corr:.2f}); "
-                  f"skipping")
+            print(f"[regenerate] no reliable .rpl alignment (corr {corr:.2f}); skipping")
             return None
     times = np.minimum(offset + np.arange(T) * TICK_DT, rpl.t[-1])
     states, electrics = _resample_rpl(rpl, times)
+    # the route the episode was driven on: the .rpl carries no route, so offline
+    # regeneration can only carry the one a live pass recorded with the episode
+    # (the route itself is planned by the game - see _run_live)
+    route = _route_from_geometry((ep or {}).get("route"))
 
-    obs = {k: [] for k in ("rpm", "imu_acc", "imu_angvel", "drift_angle",
-                           "airspeed", "is_shifting", "gear")}
+    obs = {
+        k: []
+        for k in ("rpm", "imu_acc", "imu_angvel", "drift_angle", "airspeed", "is_shifting", "gear", "steering", "next", "attack", "turns")
+    }
     ffb, bev = [], []
     action_hist, reward_hist, info_hist = [], [], []
+    pose_hist, progress_hist = [], []
+    wheel_hist = []  # the wheel angle per step, for the delayed steering channel
     prev_state = None
     prev_pos = None
+    # the route progress and attack angle of the previous step, for the reward's
+    # route terms (None / NaN when there is no route): the progress is the
+    # strict one, the arc length where the perpendicular through the car meets
+    # the route, so a step that left the route has no delta to carry over
+    prev_progress = None
+    prev_attack = float("nan")
+    # the car's arc length along the route as of the previous step: the stretch
+    # of route it is on is found near this, so a route that comes back close to
+    # a stretch it drove long ago does not read the car as kilometres into its
+    # own route (see Route.progress_on_route's near_s)
+    track_s = 0.0
+    # whether the rebuilt episode was cut where the driving left the route
+    left_route = False
     # the BEV grid rotation of the previous step, reused by a step that
     # registers a hit (the same travel-direction freeze the live env applies,
     # see VehicleRig._bev_rotation_angle)
@@ -263,7 +328,7 @@ def _regenerate_offline(ep, rpl, navigraph):
         e = electrics[i] or {}
         drift = drift_from_state(state)
         acc, angvel = derive_imu(prev_state, state)
-        if drift["airSpeed"] <= 1.0:   # mirrors rig.get_obs
+        if drift["airSpeed"] <= 1.0:  # mirrors rig.get_obs
             acc = np.zeros(3, dtype=np.float32)
             angvel = np.zeros(3, dtype=np.float32)
         acc, angvel = to_cpu(acc), to_cpu(angvel)
@@ -272,36 +337,76 @@ def _regenerate_offline(ep, rpl, navigraph):
         gear = float(e.get("gear", 0.0))
         pb = float(e.get("parkingbrake_input", 0.0))
         th = float(e.get("throttle_input", 0.0))
-        obs["rpm"].append(np.clip(e.get("rpm", 0.0) / e["maxrpm"], 0.0, 1.0)
-                          if e.get("maxrpm") else 0.0)
+        brake = float(e.get("brake_input", 0.0))
+        obs["rpm"].append(
+            np.clip(e.get("rpm", 0.0) / e["maxrpm"], 0.0, 1.0) if e.get("maxrpm") else 0.0
+        )
         obs["imu_acc"].append(acc)
         obs["imu_angvel"].append(angvel)
         obs["drift_angle"].append(np.clip(drift["angle"] / ANGLE_MAX, -1.0, 1.0))
-        obs["airspeed"].append(min(AIRSPEED_MAX_KPH, drift["airSpeed"])
-                               / AIRSPEED_MAX_KPH)
+        obs["airspeed"].append(min(AIRSPEED_MAX_KPH, drift["airSpeed"]) / AIRSPEED_MAX_KPH)
         obs["is_shifting"].append(1.0 if is_shifting else 0.0)
         obs["gear"].append((gear + 1.0) / (MAX_GEAR + 1.0))
-        # the recorded action (the drive env's human-mode applied_action)
-        steering = float(e.get("steering", 0.0)) / DEFAULT_STEERING_WHEEL_LOCK
-        action = np.concatenate([
-            np.array([
-                float(np.clip(steering, -1.0, 1.0)),
-                float(np.clip(th - float(e.get("brake_input", 0.0)), -1.0, 1.0)),
-                float(np.clip(pb, -1.0, 1.0)),
-            ], dtype=np.float32),
-            gear_to_action(int(round(gear))),
-        ])
+        # the route channels at this step, from the rebuilt route evaluated at
+        # the .rpl pose - the same math the live env uses (wrappers.route_channels)
+        if route is None:
+            channels = neutral_route_obs()
+            progress = float("nan")
+            on_route = float("nan")
+            attack = float("nan")
+        else:
+            # the strict progress: NaN when the perpendicular through the car
+            # meets no part of the route, i.e. the car has left it (see reward).
+            # Anchored on the previous step's progress, so the reward and the
+            # attack angle use the stretch the car is actually driving
+            on_route = route.progress_on_route(state["pos"], near_s=track_s)
+            if np.isfinite(on_route):
+                track_s = float(on_route)
+            progress = float(route.progress(state["pos"]))
+            attack = route.attack_angle(state["pos"], state["dir"], track_s)
+            channels = route_channels(route, state["pos"], state["dir"], track_s)
+        obs["next"].append(channels["next"])
+        obs["attack"].append(channels["attack"])
+        obs["turns"].append(channels["turns"])
+        progress_hist.append(progress)
+        # the wheel position the replay actually had, in the steering axes'
+        # convention (the recorded electrics angle is negated
+        # relative to the steering input), normalised by the wheel lock - the
+        # same channel the live env observes
+        wheel_deg = wheel_position_deg(e.get("steering", 0.0))
+        wheel = float(np.clip(wheel_deg / DEFAULT_STEERING_WHEEL_LOCK, -1.0, 1.0))
+        wheel_hist.append(wheel)
+        # written ``steering_lag`` steps older than this step, so a regenerated
+        # episode carries the same delayed steering channel the collector writes
+        obs["steering"].append(wheel_hist[-1 - steering_lag]
+                               if len(wheel_hist) > steering_lag else wheel)
+        # the recorded action (the drive env's human-mode applied_action): the
+        # two steering axes encode that wheel position, as a fraction of the
+        # wheel lock on the axis of its direction; the brake pedal is its own
+        # axis and the throttle rides on the gear the driver was in
+        steering = steering_action_from_position(wheel_deg, DEFAULT_STEERING_WHEEL_LOCK)
+        action = np.concatenate(
+            [
+                steering,
+                np.array(
+                    [
+                        float(np.clip(brake, 0.0, 1.0)),
+                        float(np.clip(pb, 0.0, 1.0)),
+                    ],
+                    dtype=np.float32,
+                ),
+                gear_to_action(int(round(gear)), th),
+            ]
+        )
         # the per-step damage is reused from the original episode (the .rpl
         # does not record it): it feeds both the reward and the travel-direction
         # freeze below
         dmg_delta = 0.0
         if ep is not None:
-            dmg_delta = float(ep["info"][i].get("reward_components", {})
-                              .get("dmg_delta", 0.0))
+            dmg_delta = float(ep["info"][i].get("reward_components", {}).get("dmg_delta", 0.0))
         # the grid rotation for this step, frozen to the previous step's on a
         # hit: a crash pose has no reliable travel direction
-        angle = bev_rotation_angle(drift, gear, damage_delta=dmg_delta,
-                                   prev_angle=prev_angle)
+        angle = bev_rotation_angle(drift, gear, damage_delta=dmg_delta, prev_angle=prev_angle)
         prev_angle = angle
         # the road grid (1.0 = drivable) around the car, from the cached
         # network (used to correct the LiDAR BEV below); an all-zero grid
@@ -310,23 +415,49 @@ def _regenerate_offline(ep, rpl, navigraph):
             fwd, left = car_grid_axes(state, gear, angle=angle)
             road = navigraph.to_bev(state["pos"], fwd=fwd, left=left)
         except Exception:
+            fwd, left = None, None
             road = np.zeros((BEV_N, BEV_N), float)
         road = to_cpu(road)
+        # the BEV pose of this step, recorded with the episode so the offline
+        # video can place the route geometry in the BEV (see _save_offline)
+        pose_hist.append((to_cpu(state["pos"]), to_cpu(fwd), to_cpu(left))
+                         if fwd is not None else None)
         # on-road determination (mirrors the live env's no-route path): the
         # strict navigraph check; off-road scales the reward down
         try:
             on_road = navigraph.is_on_road(state["pos"])
         except Exception:
             on_road = None
-        # the reward, with the per-step damage reused from the original
-        # episode (the .rpl doesn't record it); the signed distance reward is
-        # 0.0 offline (the route's waypoints are unknown without the game)
-        distance = (0.0 if prev_pos is None
-                    else float(np.linalg.norm(state["pos"] - prev_pos)))
+        # the reward, with the per-step damage reused from the original episode
+        # (the .rpl doesn't record it); the signed route-progress delta and the
+        # attack-angle delta come from the rebuilt route, and are 0.0 when the
+        # episode has no recorded route - exactly as the live env with no route
+        distance = 0.0 if prev_pos is None else float(np.linalg.norm(state["pos"] - prev_pos))
         prev_pos = state["pos"]
+        wp_delta = 0.0
+        if (prev_progress is not None and np.isfinite(on_route)
+                and np.isfinite(prev_progress)):
+            wp_delta = on_route - float(prev_progress)
+        # a step is off the route when a route exists but the perpendicular
+        # through the car meets no part of it: no route reward at all
+        off_route = route is not None and not np.isfinite(on_route)
+        attack_delta = 0.0
+        if np.isfinite(prev_attack) and np.isfinite(attack):
+            # the attack angle's magnitude closing on the centerline: positive
+            # when the car rotates back toward the route (see compute_reward)
+            attack_delta = abs(float(prev_attack)) - abs(float(attack))
+        prev_progress = on_route
+        prev_attack = attack
         reward, comps = compute_reward(
-            distance, drift["scoreAdded"], dmg_delta, 0.0,
-            offroad=on_road is False, reversing=drift["reversing"])
+            distance,
+            drift["scoreAdded"],
+            dmg_delta,
+            wp_delta,
+            offroad=on_road is False,
+            reversing=drift["reversing"],
+            attack_delta=attack_delta,
+            off_route=off_route,
+        )
         if "ffb" in obs_in:
             ffb.append(obs_in["ffb"][i])
         else:
@@ -335,45 +466,85 @@ def _regenerate_offline(ep, rpl, navigraph):
         # against the road network (step i is the same physics tick), or -
         # for a bare .rpl with no LiDAR - the road network itself (road
         # surface = road level, off-road = obstacle)
-        lidar = (bev_in[i] if bev_in is not None
-                 else ((1.0 - road) * 255.0).astype(np.uint8)[None, ...])
-        bev.append(to_cpu(correct_lidar_bev(lidar, road)))
+        lidar = (
+            bev_in[i] if bev_in is not None else ((1.0 - road) * 255.0).astype(np.uint8)[None, ...]
+        )
+        # the corrected LiDAR BEV, traced by the beams: the space behind every
+        # surface a beam hits reads as an obstacle, exactly as the live env
+        # builds it (core.rig.get_obs); the road grid this loop already has is
+        # handed to the trace so only the road that reaches the car is left
+        # unpainted
+        bev.append(to_cpu(beam_traced_bev(correct_lidar_bev(lidar, road), road)))
         action_hist.append(action)
         reward_hist.append(reward)
         info_hist.append({"reward_components": comps, "applied_action": action})
+        if off_route:
+            # the driving has left the route: the rebuilt episode ends here, the
+            # same cut the live env makes (see BeamNGBaseEnv._off_route)
+            info_hist[-1]["off_route"] = True
+            left_route = True
+            break
 
+    # the episode spans only the steps up to the cut
+    T = len(reward_hist)
+    if T == 0:
+        print("[regenerate] the .rpl never drives the recorded route; skipping")
+        return None
+    terminated = ep["terminated"][:T].copy() if ep is not None else np.zeros(T, bool)
+    truncated = ep["truncated"][:T].copy() if ep is not None else np.ones(T, bool)
+    if left_route:
+        # the cut is where the driving left the route: the episode ends there
+        # (truncated - the driving could go on, just not on this route)
+        terminated[-1] = False
+        truncated[-1] = True
     out_obs = {
-        "rpm":         np.array(obs["rpm"], np.float32).reshape(T, 1),
-        "imu_acc":     np.array(obs["imu_acc"], np.float32),
-        "imu_angvel":  np.array(obs["imu_angvel"], np.float32),
+        "rpm": np.array(obs["rpm"], np.float32).reshape(T, 1),
+        "imu_acc": np.array(obs["imu_acc"], np.float32),
+        "imu_angvel": np.array(obs["imu_angvel"], np.float32),
         "drift_angle": np.array(obs["drift_angle"], np.float32).reshape(T, 1),
-        "airspeed":    np.array(obs["airspeed"], np.float32).reshape(T, 1),
+        "airspeed": np.array(obs["airspeed"], np.float32).reshape(T, 1),
         "is_shifting": np.array(obs["is_shifting"], np.float32).reshape(T, 1),
-        "gear":        np.array(obs["gear"], np.float32).reshape(T, 1),
-        "ffb":         np.array(ffb, np.float32).reshape(T, 1),
-        "bev":         np.array(bev, np.uint8),
-        # the route channels are neutral: the offline regeneration has no
-        # route (the .rpl doesn't record one)
-        "next":        np.zeros((T, 3), np.float32),
-        "attack":      np.zeros((T, 1), np.float32),
-        "turns":       np.zeros((T, 3), np.float32),
+        "gear": np.array(obs["gear"], np.float32).reshape(T, 1),
+        "ffb": np.array(ffb, np.float32).reshape(T, 1),
+        "steering": np.array(obs["steering"], np.float32).reshape(T, 1),
+        "bev": np.array(bev, np.uint8),
+        # the route channels recomputed from the rebuilt route at each .rpl
+        # pose; neutral when the source episode recorded no route
+        "next": np.array(obs["next"], np.float32),
+        "attack": np.array(obs["attack"], np.float32),
+        "turns": np.array(obs["turns"], np.float32),
     }
     meta = {}
     if ep is not None:
-        meta = {k: v for k, v in ep["meta"].items()
-                if k not in ("space_obs", "space_act", "env_meta")}
+        meta = {
+            k: v for k, v in ep["meta"].items() if k not in ("space_obs", "space_act", "env_meta")
+        }
     meta["ep_reward"] = float(np.sum(reward_hist))
     meta["ep_length"] = T
+    meta["ep_terminated"] = np.bool_(bool(terminated[-1]))
+    meta["ep_truncated"] = np.bool_(bool(truncated[-1]))
+    meta["steering_lag"] = np.int32(steering_lag)
+    bev_pos, bev_fwd, bev_left = _stack_poses(pose_hist, T)
+    geometry = (None if route is None else {
+        "centerline": route.centerline,
+        "waypoints": route.waypoints,
+        "gate_s": route.gate_s,
+    })
     return {
         "obs": out_obs,
         "action": np.array(action_hist, np.float32),
         "reward": np.array(reward_hist, np.float32),
-        "terminated": (ep["terminated"] if ep is not None
-                       else np.zeros(T, bool)),
-        "truncated": (ep["truncated"] if ep is not None
-                      else np.ones(T, bool)),
+        "terminated": terminated,
+        "truncated": truncated,
         "info": info_hist,
         "meta": meta,
+        # the route and the per-step pose/progress, saved with the episode so
+        # the offline video can render the route (see _save_offline)
+        "route_geometry": geometry,
+        "bev_pos": bev_pos,
+        "bev_fwd": bev_fwd,
+        "bev_left": bev_left,
+        "route_progress": np.array(progress_hist, np.float32),
     }
 
 
@@ -381,20 +552,27 @@ def _save_offline(path, ep, space_obs, space_act, env_meta):
     """Write a rebuilt episode in the collector's layout (self-contained: the
     current observation/action spaces are embedded)."""
     payload = {f"obs_{k}": v for k, v in ep["obs"].items()}
-    payload.update({
-        "action": ep["action"],
-        "reward": ep["reward"],
-        "terminated": ep["terminated"],
-        "truncated": ep["truncated"],
-        "info": np.array(ep["info"], dtype=object),
-    })
+    payload.update(
+        {
+            "action": ep["action"],
+            "reward": ep["reward"],
+            "terminated": ep["terminated"],
+            "truncated": ep["truncated"],
+            "info": np.array(ep["info"], dtype=object),
+        }
+    )
     for k, v in ep["meta"].items():
         payload[k] = v if isinstance(v, np.ndarray) else np.array(v)
-    payload.update({
-        "space_obs": np.frombuffer(pickle.dumps(space_obs), np.uint8),
-        "space_act": np.frombuffer(pickle.dumps(space_act), np.uint8),
-        "env_meta": np.frombuffer(pickle.dumps(env_meta), np.uint8),
-    })
+    # the route geometry + the per-step BEV pose / progress, in the same layout
+    # the collector writes (see data.collector._route_payload)
+    payload.update(_route_payload(ep))
+    payload.update(
+        {
+            "space_obs": np.frombuffer(pickle.dumps(space_obs), np.uint8),
+            "space_act": np.frombuffer(pickle.dumps(space_act), np.uint8),
+            "env_meta": np.frombuffer(pickle.dumps(env_meta), np.uint8),
+        }
+    )
     np.savez_compressed(path, **payload)
 
 
@@ -406,6 +584,7 @@ def _load_navigraph(path, level):
         return Navigraph.load(path)
     print(f"[regenerate] no road cache at {path}; fetching from the game")
     from beamng_tech_env.core.game import GameDriver
+
     driver = GameDriver()
     try:
         driver.connect()
@@ -414,8 +593,7 @@ def _load_navigraph(path, level):
         nav = Navigraph.from_beamng(driver.beamng)
         path.parent.mkdir(parents=True, exist_ok=True)
         nav.save(path)
-        print(f"[regenerate] cached the road network ({nav.num_segments} "
-              f"segments) -> {path}")
+        print(f"[regenerate] cached the road network ({nav.num_segments} segments) -> {path}")
         return nav
     finally:
         driver.close()
@@ -427,10 +605,12 @@ def _run_offline(pairs, args) -> None:
     # are part of the default observation, so the wrapper's space
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
     from beamng_tech_env.wrappers import RouteObsWrapper
+
     env = RouteObsWrapper(BeamNGTechEnv())
     space_obs, space_act = env.observation_space, env.action_space
-    roads = (Path(args.roads) if args.roads
-             else Path(args.data).parent / "roads" / f"{args.level}.npz")
+    roads = (
+        Path(args.roads) if args.roads else Path(args.data).parent / "roads" / f"{args.level}.npz"
+    )
     navigraph = _load_navigraph(roads, args.level)
 
     out_dir = Path(args.out)
@@ -439,11 +619,10 @@ def _run_offline(pairs, args) -> None:
     done = skipped = 0
     try:
         for ep_path, rpl_path in pairs:
-            print(f"[{done + skipped + 1}/{len(pairs)}] {rpl_path.name}",
-                  flush=True)
+            print(f"[{done + skipped + 1}/{len(pairs)}] {rpl_path.name}", flush=True)
             ep = _load_episode(ep_path) if ep_path is not None else None
             rpl = RplTrajectory(rpl_path)
-            out = _regenerate_offline(ep, rpl, navigraph)
+            out = _regenerate_offline(ep, rpl, navigraph, args.steering_lag)
             if out is None:
                 skipped += 1
                 continue
@@ -451,17 +630,21 @@ def _run_offline(pairs, args) -> None:
             # a bare .rpl has no source index, so it takes the next free one
             idx, next_index = _out_index(ep_path, next_index)
             path = out_dir / f"episode_{idx:06d}.npz"
-            _save_offline(path, out, space_obs, space_act,
-                          {"env_id": ENV_ID})
+            _save_offline(path, out, space_obs, space_act, {"env_id": ENV_ID})
             done += 1
-            print(f"    len={len(out['reward']):5d} "
-                  f"reward={float(out['reward'].sum()):10.2f} -> {path.name}",
-                  flush=True)
+            print(
+                f"    len={len(out['reward']):5d} "
+                f"reward={float(out['reward'].sum()):10.2f} -> {path.name}",
+                flush=True,
+            )
     except KeyboardInterrupt:
-        print(f"\n[regenerate] interrupted; keeping the {done} completed "
-              f"episode(s) (the in-progress one is discarded)")
-    print(f"[regenerate] {done}/{len(pairs)} episodes -> {args.out} "
-          f"({skipped} skipped)", flush=True)
+        print(
+            f"\n[regenerate] interrupted; keeping the {done} completed "
+            f"episode(s) (the in-progress one is discarded)"
+        )
+    print(
+        f"[regenerate] {done}/{len(pairs)} episodes -> {args.out} ({skipped} skipped)", flush=True
+    )
 
 
 def _reuse_ffb(out_path, ep_path):
@@ -497,8 +680,10 @@ def _reuse_ffb(out_path, ep_path):
         offset, corr = _align_episode(air_out, air_src)
         delta = int(round(offset / TICK_DT)) if offset is not None else None
     if delta is None or corr < ALIGN_MIN_CORR:
-        print(f"[regenerate] {Path(out_path).name}: no reliable FFB "
-              f"alignment (corr {corr:.2f}); keeping the live FFB")
+        print(
+            f"[regenerate] {Path(out_path).name}: no reliable FFB "
+            f"alignment (corr {corr:.2f}); keeping the live FFB"
+        )
         return
     j = np.arange(len(air_out))
     i = j + delta
@@ -509,16 +694,19 @@ def _reuse_ffb(out_path, ep_path):
     np.savez_compressed(out_path, **payload)
 
 
+
 def _run_live(pairs, args) -> None:
     import beamng_tech_env  # noqa: F401  (registers the env ids)
     from beamng_tech_env.envs.replay_env import BeamNGReplayEnv
     from beamng_tech_env.wrappers import RouteObsWrapper
 
-    # the route channels are part of the default observation; the replay env
-    # has no route (the .rpl doesn't record one), so they read neutral
+    # the route channels are part of the default observation, and this is where
+    # the route is generated: the replay env plans it with the game from the
+    # replay's own poses (see core.roads.recording_route), so the regenerated
+    # channels and the route-based part of the reward are the real ones
     env = RouteObsWrapper(BeamNGReplayEnv())
-    collector = TrajectoryCollector(env, out_dir=args.out,
-                                    env_meta={"env_id": ENV_ID})
+    collector = TrajectoryCollector(env, out_dir=args.out, env_meta={"env_id": ENV_ID},
+                                    steering_lag=args.steering_lag)
     stats = []
     try:
         for ep_path, replay in pairs:
@@ -534,65 +722,101 @@ def _run_live(pairs, args) -> None:
             # read back from info["applied_action"] (the electrics sensor)
             result = collector.collect_episode(
                 None, max_steps=args.max_steps, human=True,
-                options={"replay": rel}, replay=rel)
+                options={"replay": rel},
+                replay=rel
+            )
             stats.append(result)
             # the live FFB read is always 0 (the replayed vehicle is a clone
             # the hydros module doesn't drive): reuse the source episode's
             # FFB, aligned by airspeed, like offline mode does
             _reuse_ffb(result["path"], ep_path)
             tag = "term" if result["terminated"] else "trunc"
-            print(f"    {tag} len={result['length']:5d} "
-                  f"reward={result['reward']:10.2f} -> {Path(result['path']).name}",
-                  flush=True)
+            print(
+                f"    {tag} len={result['length']:5d} "
+                f"reward={result['reward']:10.2f} -> {Path(result['path']).name}",
+                flush=True,
+            )
     except KeyboardInterrupt:
-        print(f"\n[regenerate] interrupted; keeping the {len(stats)} completed "
-              f"episode(s) (the in-progress replay is discarded)")
+        print(
+            f"\n[regenerate] interrupted; keeping the {len(stats)} completed "
+            f"episode(s) (the in-progress replay is discarded)"
+        )
     finally:
         env.close()
-    print(f"[regenerate] {len(stats)}/{len(pairs)} episodes -> {args.out}",
-          flush=True)
+    print(f"[regenerate] {len(stats)}/{len(pairs)} episodes -> {args.out}", flush=True)
 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(
         description="Regenerate dataset episodes from .rpl replays: offline "
-                    "by default (the .rpl drives the rebuild, the FFB is "
-                    "reused from the original episode, the beams come from "
-                    "the road network sensor, and the road BEV and reward "
-                    "are recomputed); --lidar plays each .rpl in the game "
-                    "and reads the LiDAR live")
-    parser.add_argument("--data", required=True,
-                        help="the dataset directory (each episode's npz "
-                             "records its .rpl; resolved in episode order); "
-                             "a folder of .rpl files (or a single .rpl) is "
-                             "also accepted")
-    parser.add_argument("--out", required=True,
-                        help="output directory for the regenerated episodes "
-                             "(appended to: indices continue past existing files)")
-    parser.add_argument("--lidar", action="store_true",
-                        help="play each .rpl in the game and read the LiDAR "
-                             "BEV live (the FFB is reused from the original "
-                             "episode in both modes: the replayed vehicle is "
-                             "a clone the hydros module doesn't drive, so "
-                             "the live read is always 0; the default is "
-                             "offline: the pose/electrics come from the "
-                             ".rpl, the beams come from the road network "
-                             "sensor, and only the road network comes from "
-                             "the game)")
-    parser.add_argument("--roads", default=None,
-                        help="the cached road network .npz (default: "
-                             "<data root>/roads/<level>.npz); fetched from "
-                             "the game and cached when missing (offline mode)")
-    parser.add_argument("--level", default=LEVEL,
-                        help=f"the level the road network is for (default: {LEVEL})")
-    parser.add_argument("--max-steps", type=int, default=10_000,
-                        help="max steps per replay, --lidar mode only (default: 10000)")
-    parser.add_argument("--limit", type=int, default=None,
-                        help="only regenerate the first N replays (default: all)")
-    parser.add_argument("--episode", type=int, default=None,
-                        help="only regenerate the episode with this index "
-                             "(the source episode_NNNNNN.npz number; "
-                             "default: all)")
+        "by default (the .rpl drives the rebuild, the FFB is "
+        "reused from the original episode, the beams come from "
+        "the road network sensor, and the road BEV and reward "
+        "are recomputed); --lidar plays each .rpl in the game "
+        "and reads the LiDAR live"
+    )
+    parser.add_argument(
+        "--data",
+        required=True,
+        help="the dataset directory (each episode's npz "
+        "records its .rpl; resolved in episode order); "
+        "a folder of .rpl files (or a single .rpl) is "
+        "also accepted",
+    )
+    parser.add_argument(
+        "--out",
+        required=True,
+        help="output directory for the regenerated episodes "
+        "(appended to: indices continue past existing files)",
+    )
+    parser.add_argument(
+        "--lidar",
+        action="store_true",
+        help="play each .rpl in the game and read the LiDAR "
+        "BEV live (the FFB is reused from the original "
+        "episode in both modes: the replayed vehicle is "
+        "a clone the hydros module doesn't drive, so "
+        "the live read is always 0; the default is "
+        "offline: the pose/electrics come from the "
+        ".rpl, the beams come from the road network "
+        "sensor, and only the road network comes from "
+        "the game)",
+    )
+    parser.add_argument(
+        "--roads",
+        default=None,
+        help="the cached road network .npz (default: "
+        "<data root>/roads/<level>.npz); fetched from "
+        "the game and cached when missing (offline mode)",
+    )
+    parser.add_argument(
+        "--level", default=LEVEL, help=f"the level the road network is for (default: {LEVEL})"
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=10_000,
+        help="max steps per replay, --lidar mode only (default: 10000)",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None, help="only regenerate the first N replays (default: all)"
+    )
+    parser.add_argument(
+        "--steering-lag",
+        type=int,
+        default=DEFAULT_STEERING_LAG,
+        help="how many steps the steering observation is delayed by, matching "
+        "what the collector records (default: 1; 0 keeps the wheel of the "
+        "step itself)",
+    )
+    parser.add_argument(
+        "--episode",
+        type=int,
+        default=None,
+        help="only regenerate the episode with this index "
+        "(the source episode_NNNNNN.npz number; "
+        "default: all)",
+    )
     args = parser.parse_args(argv)
 
     # make the sibling packages importable when run from the repo root
@@ -606,9 +830,11 @@ def main(argv=None) -> None:
         if not pairs:
             parser.error(f"episode {args.episode} not found in {args.data}")
     if args.limit:
-        pairs = pairs[:args.limit]
-    print(f"[regenerate] {len(pairs)} episodes -> {args.out}"
-          f"{' (lidar)' if args.lidar else ''}", flush=True)
+        pairs = pairs[: args.limit]
+    print(
+        f"[regenerate] {len(pairs)} episodes -> {args.out}{' (lidar)' if args.lidar else ''}",
+        flush=True,
+    )
 
     if args.lidar:
         _run_live(pairs, args)

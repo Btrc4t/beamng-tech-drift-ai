@@ -919,7 +919,11 @@ def test_find_pairs_from_dataset(tmp_path, monkeypatch, capsys):
 
 
 def test_compute_reward():
-    from beamng_tech_env.core.constants import WAYPOINT_RATE
+    from beamng_tech_env.core.constants import (
+        DRIFT_REWARD_MAX,
+        DRIFT_REWARD_PCT,
+        WAYPOINT_RATE,
+    )
     from beamng_tech_env.core.reward import compute_reward
 
     # stationary, undamaged: nothing to reward, the reward is 0
@@ -947,29 +951,83 @@ def test_compute_reward():
     # moving, drifting: distance + drift, no other components
     total, comps = compute_reward(0.5, 50.0, 0.0, 0.5)
     assert comps["distance_reward"] == WAYPOINT_RATE * 0.5
-    assert comps["drift_reward"] == min(0.8, 50.0 * 0.01)
+    assert comps["drift_reward"] == min(DRIFT_REWARD_MAX, 50.0 * DRIFT_REWARD_PCT)
     assert total == comps["distance_reward"] + comps["drift_reward"]
 
     # damage is penalized in the total (capped at -1.0)
     total, comps = compute_reward(0.5, 50.0, 200.0, 0.5)
     assert comps["dmg_delta"] == 200.0
     assert comps["dmg_reward"] == -1.0
-    assert total == (min(0.8, 50.0 * 0.01) + WAYPOINT_RATE * 0.5 - 1.0)
+    assert total == (min(DRIFT_REWARD_MAX, 50.0 * DRIFT_REWARD_PCT)
+                     + WAYPOINT_RATE * 0.5 - 1.0)
+
+    # damage is never a bonus: the game repairs damage (or the sensor resets),
+    # and that drop pays nothing
+    total, comps = compute_reward(0.5, 50.0, -2000.0, 0.5)
+    assert comps["dmg_delta"] == 0.0
+    assert comps["dmg_reward"] == 0.0
+    assert total == min(DRIFT_REWARD_MAX, 50.0 * DRIFT_REWARD_PCT) + WAYPOINT_RATE * 0.5
+
+    # a drift score below the ceiling scales linearly
+    total, comps = compute_reward(0.5, 2.0, 0.0, 0.5)
+    assert comps["drift_reward"] == pytest.approx(2.0 * DRIFT_REWARD_PCT)
 
     # a big drift score is capped at the drift reward ceiling
     total, comps = compute_reward(0.0, 200.0, 0.0)
-    assert comps["drift_reward"] == 0.8
+    assert comps["drift_reward"] == DRIFT_REWARD_MAX
+
+    # a negative drift score never counts
+    total, comps = compute_reward(0.5, -50.0, 0.0, 0.5)
+    assert comps["drift_reward"] == 0.0
+    assert total == WAYPOINT_RATE * 0.5
 
 
-def test_compute_reward_multipliers():
+def test_compute_reward_distance_cap():
     from beamng_tech_env.core.constants import (
-        OFFROAD_REWARD_MULT,
-        REVERSING_REWARD_MULT,
+        DISTANCE_REWARD_MAX_DELTA,
+        DISTANCE_REWARD_MAX_KMH,
+        TICK_DT,
         WAYPOINT_RATE,
     )
     from beamng_tech_env.core.reward import compute_reward
 
-    base = min(0.8, 50.0 * 0.01) + WAYPOINT_RATE * 0.5
+    # the ceiling is the metres one physics tick covers at the capped speed
+    # (50 kph over a 50 ms tick)
+    assert DISTANCE_REWARD_MAX_DELTA == pytest.approx(
+        DISTANCE_REWARD_MAX_KMH / 3.6 * TICK_DT)
+
+    # under the ceiling, route progress pays in full
+    total, comps = compute_reward(0.5, 0.0, 0.0, 0.5)
+    assert comps["wp_delta"] == pytest.approx(0.5)
+    assert total == WAYPOINT_RATE * 0.5
+
+    # a step faster than the ceiling earns no more than the capped distance:
+    # speeding past 50 kph stops increasing the distance reward
+    total, comps = compute_reward(2.0, 0.0, 0.0, 2.0)
+    assert comps["wp_delta"] == pytest.approx(DISTANCE_REWARD_MAX_DELTA)
+    assert total == WAYPOINT_RATE * DISTANCE_REWARD_MAX_DELTA
+
+    # the ceiling limits forward progress only: backing up is charged in full
+    total, comps = compute_reward(2.0, 0.0, 0.0, -2.0)
+    assert comps["wp_delta"] == pytest.approx(-2.0)
+    assert total == -WAYPOINT_RATE * 2.0
+
+    # no ceiling when the cap is turned off
+    total, comps = compute_reward(2.0, 0.0, 0.0, 2.0, distance_cap=None)
+    assert comps["wp_delta"] == pytest.approx(2.0)
+
+
+def test_compute_reward_multipliers():
+    from beamng_tech_env.core.constants import (
+        DRIFT_REWARD_MAX,
+        DRIFT_REWARD_PCT,
+        OFFROAD_REWARD_MULT,
+        REWARD_DEADBAND,
+        WAYPOINT_RATE,
+    )
+    from beamng_tech_env.core.reward import compute_reward
+
+    base = min(DRIFT_REWARD_MAX, 50.0 * DRIFT_REWARD_PCT) + WAYPOINT_RATE * 0.5
 
     # on-road, moving forward: the full reward, no multiplier
     total, comps = compute_reward(0.5, 50.0, 0.0, 0.5)
@@ -982,26 +1040,109 @@ def test_compute_reward_multipliers():
     assert comps["reward_mult"] == OFFROAD_REWARD_MULT
     assert total == base * OFFROAD_REWARD_MULT
 
-    # reversing (the drift data's flag): the total reward is scaled to
-    # REVERSING_REWARD_MULT
-    total, comps = compute_reward(0.5, 50.0, 0.0, 0.5, reversing=True)
-    assert comps["reversing"] is True
-    assert comps["reward_mult"] == REVERSING_REWARD_MULT
-    assert total == base * REVERSING_REWARD_MULT
-
-    # both: the lowest multiplier wins (the two never stack)
-    total, comps = compute_reward(0.5, 50.0, 0.0, 0.5, offroad=True,
-                                  reversing=True)
-    assert comps["reward_mult"] == min(OFFROAD_REWARD_MULT,
-                                       REVERSING_REWARD_MULT)
-    assert total == base * min(OFFROAD_REWARD_MULT, REVERSING_REWARD_MULT)
-
     # the damage penalty is part of the total, so the multiplier scales it
-    total, comps = compute_reward(0.5, 50.0, 200.0, 0.5, offroad=True)
-    assert total == (base - 1.0) * OFFROAD_REWARD_MULT
+    total, comps = compute_reward(0.5, 50.0, 100.0, 0.5, offroad=True)
+    assert total == pytest.approx((base - 0.5) * OFFROAD_REWARD_MULT)
+
+    # scaled down far enough, the total falls inside the deadband and is 0
+    total, comps = compute_reward(0.5, 0.016, 0.0, 0.0, offroad=True)
+    assert comps["drift_reward"] == pytest.approx(0.004)
+    assert total == 0.0
+    # a total just above the deadband survives the off-road scaling
+    total, _ = compute_reward(0.5, 0.02, 0.0, 0.0, offroad=True)
+    assert total == pytest.approx(REWARD_DEADBAND)
+
+
+def test_compute_reward_reversing():
+    from beamng_tech_env.core.constants import (
+        ALIGN_REWARD_MAX_DELTA,
+        ALIGN_REWARD_RATE,
+        DISTANCE_REWARD_MAX_DELTA,
+        DRIFT_REWARD_MAX,
+        OFFROAD_REWARD_MULT,
+        WAYPOINT_RATE,
+    )
+    from beamng_tech_env.core.reward import compute_reward
+
+    # reversing: the drift and distance terms are dropped and the reward is the
+    # attack angle closing on the centerline
+    total, comps = compute_reward(5.0, 80.0, 0.0, 5.0, reversing=True,
+                                  attack_delta=30.0)
+    assert comps["reversing"] is True
+    assert comps["reward_mult"] == 1.0
+    assert comps["align_reward"] == pytest.approx(ALIGN_REWARD_RATE * 30.0)
+    assert total == pytest.approx(ALIGN_REWARD_RATE * 30.0)
+    assert comps["drift_reward"] == DRIFT_REWARD_MAX  # computed but not in the total
+    # 5 m in one step is 100 kph, so the distance term is capped at the metres
+    # a 50 kph car covers in a tick
+    assert comps["distance_reward"] == WAYPOINT_RATE * DISTANCE_REWARD_MAX_DELTA
+
+    # swinging further away from the centerline is punished
+    total, _ = compute_reward(1.0, 0.0, 0.0, 1.0, reversing=True, attack_delta=-10.0)
+    assert total == pytest.approx(-ALIGN_REWARD_RATE * 10.0)
+
+    # no route (NaN attack delta): nothing to reward
+    total, comps = compute_reward(1.0, 0.0, 0.0, 1.0, reversing=True,
+                                  attack_delta=float("nan"))
+    assert comps["attack_delta"] == 0.0
+    assert total == 0.0
+
+    # a route-tangent flip at a junction can swing the attack angle by close to
+    # 180 deg in a single step; only ALIGN_REWARD_MAX_DELTA of it counts
+    total, comps = compute_reward(1.0, 0.0, 0.0, 1.0, reversing=True,
+                                  attack_delta=174.0)
+    assert comps["attack_delta"] == ALIGN_REWARD_MAX_DELTA
+    assert total == pytest.approx(ALIGN_REWARD_RATE * ALIGN_REWARD_MAX_DELTA)
+    total, comps = compute_reward(1.0, 0.0, 0.0, 1.0, reversing=True,
+                                  attack_delta=-174.0)
+    assert comps["attack_delta"] == -ALIGN_REWARD_MAX_DELTA
+    assert total == pytest.approx(-ALIGN_REWARD_RATE * ALIGN_REWARD_MAX_DELTA)
+
+    # the damage penalty still applies while reversing
+    total, _ = compute_reward(1.0, 0.0, 200.0, 1.0, reversing=True, attack_delta=20.0)
+    assert total == pytest.approx(ALIGN_REWARD_RATE * 20.0 - 1.0)
+
+    # off-road still scales the reversing reward
+    total, comps = compute_reward(1.0, 0.0, 0.0, 1.0, offroad=True, reversing=True,
+                                  attack_delta=30.0)
+    assert comps["reward_mult"] == OFFROAD_REWARD_MULT
+    assert total == pytest.approx(ALIGN_REWARD_RATE * 30.0 * OFFROAD_REWARD_MULT)
+
+
+def test_compute_reward_deadband():
+    from beamng_tech_env.core.constants import REWARD_DEADBAND, WAYPOINT_RATE
+    from beamng_tech_env.core.reward import compute_reward
+
+    below = REWARD_DEADBAND * 0.75 / WAYPOINT_RATE
+    # a total below the deadband in absolute value is rounded to 0, both ways,
+    # while the components keep their unrounded values
+    total, comps = compute_reward(0.5, 0.0, 0.0, below)
+    assert total == 0.0
+    assert comps["distance_reward"] == pytest.approx(REWARD_DEADBAND * 0.75)
+    total, comps = compute_reward(0.5, 0.0, 0.0, -below)
+    assert total == 0.0
+    assert comps["distance_reward"] == pytest.approx(-REWARD_DEADBAND * 0.75)
+
+    # at or above the deadband the total is kept
+    total, _ = compute_reward(0.5, 0.0, 0.0, REWARD_DEADBAND / WAYPOINT_RATE)
+    assert total == pytest.approx(REWARD_DEADBAND)
+    total, _ = compute_reward(0.5, 0.0, 0.0, -REWARD_DEADBAND / WAYPOINT_RATE)
+    assert total == pytest.approx(-REWARD_DEADBAND)
+
+    # the deadband is a noise floor, not a floor on slow driving: creeping a
+    # centimetre along the route is a real (small) reward, not noise
+    total, _ = compute_reward(0.01, 0.0, 0.0, 0.01)
+    assert total == pytest.approx(WAYPOINT_RATE * 0.01)
+
+    # components that nearly cancel leave a deadband total
+    total, comps = compute_reward(1.0, 0.1604, 8.0, 0.0)
+    assert total == 0.0
+    assert comps["drift_reward"] == pytest.approx(0.0401)
+    assert comps["dmg_reward"] == pytest.approx(-0.04)
 
 
 def test_compute_reward_no_route():
+    from beamng_tech_env.core.constants import DRIFT_REWARD_MAX, DRIFT_REWARD_PCT
     from beamng_tech_env.core.reward import compute_reward
 
     # no route (NaN delta): the distance reward is 0.0, the other components
@@ -1009,8 +1150,40 @@ def test_compute_reward_no_route():
     total, comps = compute_reward(0.5, 50.0, 0.0, float("nan"))
     assert comps["wp_delta"] == 0.0
     assert comps["distance_reward"] == 0.0
-    assert comps["drift_reward"] == min(0.8, 50.0 * 0.01)
+    assert comps["drift_reward"] == min(DRIFT_REWARD_MAX, 50.0 * DRIFT_REWARD_PCT)
     assert total == comps["drift_reward"]
+
+
+def test_compute_reward_off_route():
+    from beamng_tech_env.core.constants import OFFROAD_REWARD_MULT
+    from beamng_tech_env.core.reward import compute_reward
+
+    # the car has left the route: no drift, distance or alignment credit, only
+    # the damage penalty survives
+    total, comps = compute_reward(5.0, 200.0, 100.0, 5.0, attack_delta=30.0,
+                                  off_route=True)
+    assert comps["off_route"] is True
+    assert comps["drift_reward"] == 0.0
+    assert comps["distance_reward"] == 0.0
+    assert comps["wp_delta"] == 0.0
+    assert comps["align_reward"] == 0.0
+    assert total == pytest.approx(-0.5)
+
+    # reversing off the route earns nothing either
+    total, _ = compute_reward(1.0, 0.0, 0.0, 1.0, reversing=True,
+                              attack_delta=30.0, off_route=True)
+    assert total == 0.0
+
+    # the off-road multiplier still scales the damage penalty
+    total, comps = compute_reward(1.0, 0.0, 100.0, 0.0, offroad=True,
+                                  off_route=True)
+    assert comps["reward_mult"] == OFFROAD_REWARD_MULT
+    assert total == pytest.approx(-0.5 * OFFROAD_REWARD_MULT)
+
+    # on the route (the default) nothing changes
+    total, comps = compute_reward(1.0, 0.0, 0.0, 1.0)
+    assert comps["off_route"] is False
+    assert total == pytest.approx(comps["distance_reward"])
 
 
 def test_align_episode():
@@ -1097,14 +1270,15 @@ def test_regen_offline_roundtrip():
     original episode, the LiDAR BEV is corrected in place (the "bev" channel
     is the original LiDAR corrected against the road network), and the
     curated episode's offset into the .rpl is found."""
+    from beamng_tech_env.core.array import to_cpu
     from beamng_tech_env.core.constants import (
         AIRSPEED_MAX_KPH,
         BEV_ROAD_LEVEL,
         TICK_DT,
         gear_to_action,
     )
-    from beamng_tech_env.core.array import to_cpu
     from beamng_tech_env.core.roads import car_grid_axes
+
     from data.regenerate import _regenerate_offline, _resample_rpl
 
     rpl = _synthetic_rpl()
@@ -1158,8 +1332,8 @@ def test_regen_offline_roundtrip():
         np.where(road > 0.5, BEV_ROAD_LEVEL, 100).astype(np.uint8))
     # the road_bev channel is no longer saved
     assert "road_bev" not in out["obs"]
-    # the route channels are neutral: the offline regeneration has no route
-    # (the .rpl doesn't record one)
+    # the route channels are neutral: this episode carries no recorded route
+    # (routes are planned by the live pass, see _run_live)
     assert out["obs"]["next"].shape == (T, 3)
     assert out["obs"]["attack"].shape == (T, 1)
     assert out["obs"]["turns"].shape == (T, 3)
@@ -1171,11 +1345,15 @@ def test_regen_offline_roundtrip():
                                v * 3.6 / AIRSPEED_MAX_KPH, atol=1e-2)
     assert (out["obs"]["gear"] == 3.0 / 7.0).all()
     assert (out["obs"]["rpm"] == 3000.0 / 6250.0).all()
-    # the recorded action: half throttle, 2nd gear (encoded via ALLOWED_GEARS)
-    np.testing.assert_allclose(out["action"][:, 1], 0.5, atol=1e-6)
+    # the recorded action: half throttle carried by 2nd gear, no brake pedal
+    np.testing.assert_allclose(out["action"][:, STEERING_AXES], 0.0, atol=1e-6)
     np.testing.assert_allclose(
-        out["action"][:, 3:],
-        np.tile(gear_to_action(2), (out["action"].shape[0], 1)), atol=1e-6)
+        out["action"][:, STEERING_AXES + 2:],
+        np.tile(gear_to_action(2, 0.5), (out["action"].shape[0], 1)), atol=1e-6)
+    # the wheel position is observed directly (the .rpl's steering is 0 deg)
+    np.testing.assert_allclose(out["obs"]["steering"], 0.0, atol=1e-6)
+    # neither steering axis is raised when the wheel is centred
+    np.testing.assert_allclose(out["action"][:, :STEERING_AXES], 0.0, atol=1e-6)
     # the road covers the road the car is on
     assert (road > 0.5).any(axis=(1, 2)).all()
     # the reward: zero - the offline regeneration has no route (the signed
@@ -1199,11 +1377,131 @@ def test_regen_offline_roundtrip():
     assert _regenerate_offline(ep2, rpl, navigraph) is None
 
 
+def test_regen_offline_aligns_the_grid_axes_with_the_travel():
+    """The BEV grid axes saved with a rebuilt episode follow the travel
+    direction, not the heading: a recording whose velocity is 30 deg off the
+    recorded orientation comes back with the grid axes rotated by that drift, so
+    the road the car is on runs straight up the regenerated BEV instead of
+    tilting with the slide."""
+    from beamng_tech_env.core.rpl import RplTrajectory
+
+    from data.regenerate import _regenerate_offline
+
+    t = np.arange(0.0, 20.0, 0.025)
+    speed = _synthetic_speed(t)
+    # the orientation stays identity (forward = -Y) while the path runs 30 deg
+    # to the left of it: the car slides the whole episode
+    th = np.deg2rad(30.0)
+    travel = np.array([-np.sin(th), -np.cos(th), 0.0])
+    dist = np.concatenate([[0.0], np.cumsum(0.5 * (speed[1:] + speed[:-1])
+                                            * (t[1] - t[0]))])
+    pos = travel[None, :] * dist[:, None]
+    quat = np.zeros((len(t), 4))
+    quat[:, 3] = 1.0
+    rpl = RplTrajectory.__new__(RplTrajectory)
+    rpl.t, rpl.pos, rpl.quat = t, pos, quat
+    rpl.vel = np.empty_like(pos)
+    rpl.vel[1:-1] = (pos[2:] - pos[:-2]) / (t[2:] - t[:-2])[:, None]
+    rpl.vel[0] = (pos[1] - pos[0]) / (t[1] - t[0])
+    rpl.vel[-1] = (pos[-1] - pos[-2]) / (t[-1] - t[-2])
+    e = {"gear": 3.0, "rpm": 3000.0, "maxrpm": 6250.0, "isShifting": 0.0,
+         "throttle_input": 0.5, "brake_input": 0.0, "parkingbrake_input": 0.0,
+         "steering": 0.0}
+    rpl.electrics = [dict(e) for _ in t]
+
+    out = _regenerate_offline(None, rpl, _synthetic_navigraph())
+    assert out is not None
+    fwd = np.asarray(out["bev_fwd"])
+    assert np.isfinite(fwd).all()
+    step = np.diff(np.asarray(out["bev_pos"]), axis=0)
+    travel_dir = step / np.linalg.norm(step, axis=1, keepdims=True)
+    assert np.linalg.norm(fwd[1:] - travel_dir) < 0.05
+    # ... and not the heading the .rpl recorded
+    assert np.linalg.norm(fwd[1:] - np.array([0.0, -1.0, 0.0])) > 0.4
+
+
+def test_regen_offline_carries_the_recorded_route():
+    """Offline regeneration never plans a route - the live (``--lidar``) pass
+    does, with the game - so it rebuilds the route an episode recorded: the
+    geometry round-trips through _route_from_geometry, the route channels, the
+    route progress and the route part of the reward are real, and an episode
+    with no recorded route stays neutral."""
+    from beamng_tech_env.core.constants import (
+        AIRSPEED_MAX_KPH,
+        ROUTE_DIVERGENCE_MAX,
+    )
+    from beamng_tech_env.core.roads import polyline_distances
+
+    from data.regenerate import _regenerate_offline, _route_from_geometry
+
+    # nothing recorded: no route, and a centerline too short to be one is
+    # dropped rather than turned into a degenerate route
+    assert _route_from_geometry(None) is None
+    assert _route_from_geometry({"centerline": None}) is None
+    assert _route_from_geometry({"centerline": [(0.0, 0.0, 0.0)]}) is None
+
+    rpl = _synthetic_rpl()
+    # the driving runs straight down -Y, so the route the live pass recorded for
+    # it is that line, spanning the recording
+    centerline = np.asarray(rpl.pos, np.float64)
+    seg = np.linalg.norm(np.diff(centerline, axis=0), axis=1)
+    cum = np.concatenate(([0.0], np.cumsum(seg)))
+    length = float(cum[-1])
+    gates = [int(round(f * (len(centerline) - 1))) for f in (0.0, 0.5, 1.0)]
+    geometry = {
+        "centerline": centerline,
+        "waypoints": centerline[gates],
+        "gate_s": cum[gates],
+    }
+    route = _route_from_geometry(geometry)
+    assert route is not None
+    assert route.length == pytest.approx(length, abs=1e-6)
+    assert np.allclose(route.waypoints, geometry["waypoints"])
+    assert np.allclose(route.gate_s, geometry["gate_s"])
+    # the recorded route matches the driving, which is the guarantee the live
+    # pass enforces before it stores a route at all
+    assert polyline_distances(route.centerline, rpl.pos).max() <= ROUTE_DIVERGENCE_MAX
+
+    ep = {
+        "obs": {"airspeed": (np.linalg.norm(rpl.vel, axis=1)[::2]
+                             * 3.6 / AIRSPEED_MAX_KPH).astype(np.float32)
+                             .reshape(len(rpl.t) // 2, 1)},
+        "action": np.zeros((len(rpl.t) // 2, 4), np.float32),
+        "reward": np.zeros(len(rpl.t) // 2, np.float32),
+        "terminated": np.zeros(len(rpl.t) // 2, bool),
+        "truncated": np.ones(len(rpl.t) // 2, bool),
+        "info": [{"reward_components": {"dmg_delta": 0.0}}
+                 for _ in range(len(rpl.t) // 2)],
+        "meta": {},
+        "route": geometry,
+    }
+    out = _regenerate_offline(ep, rpl, _synthetic_navigraph())
+    assert out is not None
+    T = len(out["reward"])
+    # the geometry is carried over verbatim (recorded gates included)
+    assert np.allclose(out["route_geometry"]["centerline"], centerline)
+    assert np.allclose(out["route_geometry"]["waypoints"], geometry["waypoints"])
+    assert np.allclose(out["route_geometry"]["gate_s"], geometry["gate_s"])
+    # the route progress walks the route, ending at its far end (the last step
+    # sits a little short of the recording's last pose)
+    assert out["route_progress"].shape == (T,)
+    np.testing.assert_allclose(out["route_progress"][0], 0.0, atol=1e-3)
+    np.testing.assert_allclose(out["route_progress"][-1], length, atol=2.0)
+    assert np.all(np.diff(out["route_progress"]) > 0.0)
+    # the route runs past the car at every step, so the "next gate" channel is
+    # a real delta the whole episode
+    assert np.isfinite(out["obs"]["next"]).all()
+    assert (np.abs(out["obs"]["next"]).sum(axis=1) > 0.0).all()
+    # the reward now has a route component (progress along the route)
+    assert any(c["reward_components"]["wp_delta"] > 0.0 for c in out["info"][:10])
+
+
 def test_out_index_keeps_numbering():
     """Regenerated episodes keep the source dataset's numbering: a dataset
     episode takes its own index (a skipped one leaves a gap, not a shift),
     and a bare .rpl takes the next free index."""
     from pathlib import Path
+
     from data.regenerate import _episode_index, _out_index
 
     # the index is read from the episode filename
@@ -1224,3 +1522,49 @@ def test_out_index_keeps_numbering():
     idx, next_index = _out_index(Path("episode_000001.npz"), 18)
     assert idx == 1
     assert next_index == 18
+
+
+def test_steering_channel_is_delayed(tmp_path, tiny_env):
+    """The steering channel of a recorded row shows the wheel of an earlier
+    step, so a cloned policy cannot get a near-zero error by echoing it."""
+    collector = TrajectoryCollector(tiny_env, out_dir=tmp_path / "ds",
+                                    steering_lag=1)
+    collector.collect_episodes(n_episodes=1, max_steps=6)
+    episode = load_dataset(tmp_path / "ds").episodes[0]
+    # the tiny env's steering channel, as read, per step
+    raw = np.array([min(1.0, t * 0.25) * 2.0 - 1.0 for t in range(6)], np.float32)
+    recorded = episode["obs"]["steering"][:, 0]
+    np.testing.assert_allclose(recorded[1:], raw[:-1], atol=1e-6)
+    np.testing.assert_allclose(recorded[0], raw[0], atol=1e-6)
+
+
+def test_steering_lag_zero_keeps_the_wheel_as_read(tmp_path, tiny_env):
+    collector = TrajectoryCollector(tiny_env, out_dir=tmp_path / "ds",
+                                    steering_lag=0)
+    collector.collect_episodes(n_episodes=1, max_steps=6)
+    episode = load_dataset(tmp_path / "ds").episodes[0]
+    raw = np.array([min(1.0, t * 0.25) * 2.0 - 1.0 for t in range(6)], np.float32)
+    np.testing.assert_allclose(episode["obs"]["steering"][:, 0], raw, atol=1e-6)
+
+
+def test_recorder_keeps_recorded_and_seen_obs_in_sync(tmp_path, tiny_env):
+    """The wrapper that records online delays the steering it also hands to the
+    policy, so the training contract matches what the policy is shown."""
+    from data.collector import TrajectoryRecorder
+
+    env = TrajectoryRecorder(tiny_env, out_dir=tmp_path / "online", steering_lag=1)
+    obs, _ = env.reset()
+    seen = [obs["steering"][0]]
+    terminated = False
+    while not terminated:
+        obs, _, terminated, _, _ = env.step(env.action_space.sample())
+        seen.append(obs["steering"][0])
+    episode = load_dataset(tmp_path / "online").episodes[0]
+    recorded = episode["obs"]["steering"][:, 0]
+    raw = np.array([min(1.0, t * 0.25) * 2.0 - 1.0 for t in range(len(recorded))],
+                   np.float32)
+    expected = np.concatenate([raw[:1], raw[:-1]])
+    # the rows saved are exactly the observations the policy was shown
+    np.testing.assert_allclose(recorded, expected, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(seen[:len(recorded)], np.float32),
+                              expected, atol=1e-6)

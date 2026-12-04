@@ -179,19 +179,21 @@ If you don't use `--endpoints`, one environment instance is started automaticall
 ### Training data videos
 
 `data.curate video` renders an episode as an `.mp4` so you can watch what
-the driver (or policy) did without the game: the road network corrected LiDAR BEV on the
+the driver (or policy) did without the game: the BEV the beams imply (the road
+network corrected LiDAR grid, with the space behind every surface a beam hits
+filled in as an obstacle, the road the car is on excepted) on the
 left, with the 20 ultrasonic beams overlaid (distance to the first raised return), a readout of step, gear, drift angle, speed, force feedback, and reward, plus drift angle / airspeed / force feedback telemetry panels on the
 right. Frames render in parallel.
 
 ```bash
 # render episode 6 (writes episode_000006.mp4 next to the data)
-"$VENV_PATH/bin/python" -m data.curate video --data data --episode 6
+uv run python -m data.curate video --data data --episode 6
 
 # render every episode in the dataset - takes a long time!
-"$VENV_PATH/bin/python" -m data.curate video --data data
+uv run python -m data.curate video --data data
 
 # control the output: path, frame rate, BEV width, parallel workers
-"$VENV_PATH/bin/python" -m data.curate video --data data \
+uv run python -m data.curate video --data data \
   --episode 6 --out episode6.mp4 --fps 20 --width 384 --workers 4
 ```
 
@@ -332,8 +334,11 @@ channels the `.rpl` doesn't carry (the force feedback, the per-step damage)
 are reused from the original episode. The road network, rasterized from the
 cached navigraph, is recomputed too, as the reference that corrects the BEV.
 
-The `bev` channel is the corrected LiDAR: the original episode's LiDAR BEV,
-corrected against the road network, and the beams are re-computed on it.
+The `bev` channel is the corrected LiDAR traced by the beams: the original
+episode's LiDAR BEV, corrected against the road network, then filled behind
+every surface a beam hits (the wedge widens with range to the edge of the grid,
+and is wider for the beams pointing behind the car), with the road network
+cells left as the road. The beams are re-computed on the result.
 The `--lidar` option plays each `.rpl` in the game and reads the LiDAR sensor again live to re-create the BEV - it needs the game.
 
 For the road network data, the game is used once to place the road network
@@ -372,6 +377,16 @@ episode length.
 The environment fetches the game's navigraph once (a tcom `GetRoadGraph` round trip), caches it in `core.roads.Navigraph` for the route geometry, and plans routes with the game's own `map.getPointToPointPath` (the same function the in-game route planner and navigation use).
 
 `core.roads.plan_route_game(start, end)` returns a `Route` including the centerline of the route, its waypoints (a target every 10 m plus one at every game graph node), its length, `route.next_waypoint(pos)` (the nearest waypoint and the distance to it), and `route.progress(pos)` (the arc length along the route of the nearest point on it).
+
+The reward uses `route.progress_on_route(pos)` instead: the arc length of the point where the line through the car perpendicular to the route meets the route. That perpendicular meets nothing when the car is past either end of the route or further from it than `ROUTE_PROGRESS_MAX_DIST` (20 m, the same corridor a recording is rejected for exceeding), and then the step has no route progress to credit: it earns nothing but the damage penalty. At a corner the perpendicular can miss both adjacent segments while the car sits at that corner of the route, so an interior vertex still counts as being on the route.
+
+Forward route progress is credited only up to `DISTANCE_REWARD_MAX_DELTA` per step - the distance one 20 Hz physics tick covers at `DISTANCE_REWARD_MAX_KMH` (50 kph, 0.69 m) - so past that speed driving faster earns no extra distance reward instead of ever more of it. Backward progress is charged in full. `--distance-cap-kmh` changes the limit (`0` removes it); for hosted/vector training it is set on the game host with `host_game.py --distance-cap-kmh`, where the reward is computed.
+
+The step's progress - and the attack angle measured against the centerline - is anchored on the previous step's progress (`progress_on_route(pos, near_s=...)`, searching within `ROUTE_PROGRESS_TRACK_WINDOW`, 50 m of it). A step moves the car a couple of metres, so its progress has to be near the last one; without the anchor, a route that comes back close to a stretch it drove long ago (a hairpin, a road it returns onto) puts the car a kilometre into its own route and measures the attack angle against the wrong stretch of it.
+
+The planned route starts at the spawn, and the car is turned to face the direction of its first `ROUTE_ORIENT_DIST` metres of centerline (`Route.start_direction`, used by `BeamNGTechEnv._orient_to_route`): the chord from the route's start to the point that far along it, not its second waypoint, which can be a graph node a decimetre from the spawn or the short stitch the pathfinding uses to join the car to the nearest node. `_apply_route_skip` drops a leading stretch only when the route provably doubles back over ground it already covered heading the other way: a waypoint turning more than `ROUTE_SKIP_TURN_ANGLE` (90°), or one landing within `ROUTE_SKIP_BACK_DIST` (15 m) of an earlier waypoint more than twice that far of arc before it whose outgoing stretch differs by more than `ROUTE_SKIP_TURN_ANGLE` - plain gate spacing, or a route that merely crosses its own path, is not a return. A cut can leave a tail that doubles back again, so the tail is checked the same way and cut again until the rest of the route runs forward from the spawn, or `ROUTE_SKIP_WAYPOINTS` (29) waypoints in total have been treated as passed. A route that does neither is driven whole: the spawn is not moved and no waypoints are assumed to be behind the car. The same stitch shows up in the attack angle the reversing reward measures: a polyline segment shorter than `ROUTE_STITCH_MAX` (2 m) is a join, not a stretch the route travels, so `Route.tangent` reads the direction off the arc ahead of the car there instead of off the stitch (otherwise a car facing along its own route measures as facing back along it).
+
+Leaving the route also ends the episode: the drive and replay envs truncate as soon as a step has no perpendicular onto the route, and `regenerate.py` cuts a rebuilt episode at the same step. The route's first and last segments are treated as extended by `ROUTE_PROGRESS_END_MARGIN` (5 m), so a car idling a few metres behind the spawn point, or one that has just crossed the finish, is on the route rather than off it (its progress is clamped to the route's ends). `python -m data.curate truncate-off-route --data data` applies the same cut to episodes already collected.
 
 ### Benchmark
 
