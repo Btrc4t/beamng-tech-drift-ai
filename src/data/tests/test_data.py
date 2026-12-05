@@ -479,9 +479,11 @@ def test_bc_training_reduces_loss(tiny_env, tmp_path, capsys):
 
 
 def test_bc_td3_regression(tiny_env, tmp_path, capsys):
-    from train.commands.offline import train_bc, make_dummy_env
     import argparse
+
     from stable_baselines3 import TD3
+
+    from train.commands.offline import make_dummy_env, train_bc
 
     ds = tmp_path / "ds"
     TrajectoryCollector(tiny_env, out_dir=ds).collect_episodes(
@@ -489,8 +491,11 @@ def test_bc_td3_regression(tiny_env, tmp_path, capsys):
     dataset = load_dataset(ds)
     buffer = to_replay_buffer(dataset)
 
+    from train.common import DEFAULT_WEIGHT_DECAY, apply_weight_decay
+
     args = argparse.Namespace(algo="td3", steps=60, batch_size=32, lr=3e-3,
                               entropy_coef=0.0, log_every=30, device="cpu",
+                              weight_decay=DEFAULT_WEIGHT_DECAY,
                               init=None, out=str(tmp_path / "bc_td3.zip"))
     train_bc(args, buffer, dataset.observation_space, dataset.action_space)
     out = capsys.readouterr().out
@@ -503,11 +508,18 @@ def test_bc_td3_regression(tiny_env, tmp_path, capsys):
     obs, _ = tiny_env.reset()
     action, _ = model.predict(obs, deterministic=True)
     assert action.shape == dataset.action_space.shape
+    # online runs resume from these checkpoints, and SB3 restores the optimiser
+    # state from the zip, so the decay that keeps TD3's tanh actor out of the
+    # saturated corner has to be re-applied to the loaded model
+    apply_weight_decay(model, DEFAULT_WEIGHT_DECAY)
+    assert model.actor.optimizer.param_groups[0]["weight_decay"] == DEFAULT_WEIGHT_DECAY
+    assert model.critic.optimizer.param_groups[0]["weight_decay"] == DEFAULT_WEIGHT_DECAY
 
 
 def test_bc_saves_on_interrupt(tiny_env, tmp_path, monkeypatch):
-    from train.commands.offline import train_bc
     import argparse
+
+    from train.commands.offline import train_bc
 
     monkeypatch.chdir(tmp_path)  # the default out path is relative
     ds = tmp_path / "ds"
@@ -535,6 +547,99 @@ def test_bc_saves_on_interrupt(tiny_env, tmp_path, monkeypatch):
     # algorithm's subfolder
     saved = list((tmp_path / "models/bc/ppo").glob("*.zip"))
     assert [p.name for p in saved] == ["ds_steps3.zip"]
+
+
+def test_replay_buffer_observes_beams_or_the_bev(tiny_env, tmp_path):
+    """Offline imitation uses one layout: the 20 beams or the BEV image."""
+    from train.commands.offline import build_replay_buffer
+
+    ds = tmp_path / "ds"
+    TrajectoryCollector(tiny_env, out_dir=ds).collect_episodes(
+        n_episodes=2, policy=None, max_steps=5, verbose=False)
+    dataset = load_dataset(ds)
+    frames = 2
+    bev_shape = dataset.observation_space.spaces["bev"].shape
+
+    beams = build_replay_buffer(dataset, use_beams=True, frames=frames)
+    assert "beams" in beams.observation_space.spaces
+    assert "bev" not in beams.observation_space.spaces
+
+    image = build_replay_buffer(dataset, use_beams=False, frames=frames)
+    assert "beams" not in image.observation_space.spaces
+    assert image.observation_space.spaces["bev"].shape == (frames, *bev_shape[1:])
+    assert beams.size() == image.size() == len(dataset)
+
+
+def test_bc_reports_held_out_metrics(tiny_env, tmp_path, capsys):
+    """With a validation split, the loss and RMSE are also measured on the
+    episodes the policy never trained on, and improve over training."""
+    import argparse
+
+    from train.commands.offline import build_replay_buffer, train_bc
+
+    ds, n_train, n_val = _split_dataset(tiny_env, tmp_path)
+    train_dataset = load_dataset(ds, split="train")
+    val_dataset = load_dataset(ds, split="validation")
+    buffer = build_replay_buffer(train_dataset, use_beams=False)
+    val_buffer = build_replay_buffer(val_dataset, use_beams=False)
+    assert val_buffer.size() == len(val_dataset) > 0
+
+    args = argparse.Namespace(algo="ppo", steps=120, batch_size=16, lr=3e-3,
+                              entropy_coef=0.0, log_every=40, device="cpu",
+                              init=None, out=str(tmp_path / "bc_val.zip"))
+    train_bc(args, buffer, train_dataset.observation_space,
+            train_dataset.action_space, val_buffer)
+    out = capsys.readouterr().out
+    held_out = [line for line in out.splitlines() if "val rmse=" in line]
+    assert len(held_out) >= 3  # the baseline before training plus every log
+    assert "final validation" in out
+
+    first = float(held_out[0].split("val rmse=")[1])
+    last = float(held_out[-1].split("val rmse=")[1])
+    assert last < first
+
+
+def test_bc_without_a_split_has_no_validation(tiny_env, tmp_path, capsys):
+    """A flat dataset has nothing to hold out: it trains and says so."""
+    import argparse
+
+    from train.commands.offline import cmd_offline
+
+    ds = tmp_path / "flat"
+    TrajectoryCollector(tiny_env, out_dir=ds).collect_episodes(
+        n_episodes=3, policy=None, max_steps=6, verbose=False)
+
+    args = argparse.Namespace(algo="ppo", data=str(ds), split=None,
+                val_split="validation", no_val=False,
+                steps=5, batch_size=8, lr=1e-3, entropy_coef=0.0,
+                log_every=5, device="cpu", init=None,
+                out=str(tmp_path / "bc_flat.zip"),
+                beams=False, frames=1, no_synthetic=True,
+                ai_data=False)
+    cmd_offline(args)
+    out = capsys.readouterr().out
+    assert "no validation/ split" in out
+    assert "val rmse=" not in out
+
+
+def test_validation_buffer_skips_the_split_being_trained_on(tiny_env, tmp_path):
+    import argparse
+
+    from train.commands.offline import _validation_buffer
+
+    ds, _, _ = _split_dataset(tiny_env, tmp_path)
+    args = argparse.Namespace(val_split="validation", no_val=False, split=None,
+                              device="cpu")
+    buffer = _validation_buffer(args, ds, use_beams=False, frames=1)
+    assert buffer is not None
+    assert buffer.size() == len(load_dataset(ds, split="validation"))
+
+    # training on the eval split itself would score on the training episodes
+    args.split = "validation"
+    assert _validation_buffer(args, ds, use_beams=False, frames=1) is None
+    args.split = None
+    args.no_val = True
+    assert _validation_buffer(args, ds, use_beams=False, frames=1) is None
 
 
 def test_resume_from_cli_values(tmp_path):

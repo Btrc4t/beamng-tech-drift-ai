@@ -11,17 +11,29 @@ as SB3's VecFrameStack does it online).
 the recorded actions by maximising their log-likelihood; TD3 is deterministic,
 so it regresses its action output onto them (MSE) instead. Needs no reward
 signal; it can only match the quality of the data, never exceed it.
+
+When the dataset carries a ``validation/`` split (``data.curate split``), the
+loss and action RMSE are measured on those held-out episodes too - every
+``--log-every`` steps and once at the end - so the printed numbers show
+generalisation instead of how well the policy memorised what it trained on.
 """
 from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
 import torch as th
-
-from data.dataset import resolve_dataset
 from beamng_tech_env.wrappers import beams_space, obs_to_beams
-from train.common import (ALGOS, DEFAULT_STEPS, load_training_dataset,
-                          stack_window, stacked_space)
+
+from data.dataset import load_dataset, resolve_dataset, split_subdirs
+from train.common import (
+    ALGOS,
+    DEFAULT_STEPS,
+    action_target,
+    domain_action,
+    load_training_dataset,
+    stack_window,
+    stacked_space,
+)
 
 
 def make_dummy_env(obs_space: gym.spaces.Space, act_space: gym.spaces.Space) -> gym.Env:
@@ -44,21 +56,25 @@ def make_dummy_env(obs_space: gym.spaces.Space, act_space: gym.spaces.Space) -> 
     return _Dummy()
 
 
-def build_replay_buffer(dataset, use_beams: bool = True,
-                        device: str = "cpu", frames: int = 1):
+def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1):
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
-    mode: "beams" (20 floats, the default) or the raw "bev" image, and with
-    every step observed as the last ``frames`` frames of each channel (1 = no
+    mode: "beams" (20 floats, the default) or the raw "bev" image, with every
+    step observed as the last ``frames`` frames of each channel (1 = no
     stacking). ``done`` is the terminated flag and each info carries
-    TimeLimit.truncated so SB3 bootstraps across truncations."""
+    TimeLimit.truncated so SB3 bootstraps across truncations.
+
+    The buffer is the whole dataset and stays on the CPU: the training loop
+    moves each sampled batch to the training device, so a run on the GPU never
+    has to fit the dataset in VRAM.
+    """
     from stable_baselines3.common.buffers import DictReplayBuffer
 
     float_keys = [k for k in dataset.observation_space.spaces.keys()
                   if k != "bev"]
     base = beams_space(dataset.observation_space, use_beams)
     space = stacked_space(base, frames)
-    buffer = DictReplayBuffer(len(dataset), space, dataset.action_space,
-                              device=device)
+    act_space = dataset.action_space
+    buffer = DictReplayBuffer(len(dataset), space, act_space, device="cpu")
     for ep in dataset.episodes:
         t = len(ep["reward"])
         beams = obs_to_beams(ep["obs"]) if use_beams else None
@@ -95,13 +111,58 @@ def _move(batch_obs, device):
     return batch_obs.to(device)
 
 
-def train_bc(args, buffer, obs_space, act_space) -> None:
+def _eval_metrics(policy, buffer, stochastic: bool, device: str,
+                  batch_size: int = 512):
+    """The policy's loss and action RMSE over every transition in a buffer,
+    measured with the policy in eval mode (no gradient, no entropy bonus).
+
+    Returns ``(loss, rmse)``: the loss is the mean negative log-likelihood for
+    a stochastic policy and the MSE for a deterministic one, and the RMSE is
+    the gap between the policy's mean action and the recorded one, in
+    normalized action units ([-1, 1]). The batches come from the buffer's own
+    sampler, so they are shaped exactly like the training batches."""
+    n = buffer.size()
+    if n == 0:
+        return None
+    loss_sum = sq_sum = 0.0
+    policy.set_training_mode(False)
+    try:
+        with th.no_grad():
+            for start in range(0, n, batch_size):
+                batch = buffer._get_samples(
+                    np.arange(start, min(start + batch_size, n)))
+                obs = _move(batch.observations, device)
+                recorded = batch.actions.to(device)
+                # a squashed policy (TD3) has to be measured in its own output
+                # domain, see action_target
+                target = action_target(policy, recorded)
+                if stochastic:
+                    dist = policy.get_distribution(obs)
+                    loss = -dist.log_prob(target).mean()
+                    pred = dist.mode()
+                else:
+                    pred = policy.forward(obs, deterministic=True)
+                    loss = th.nn.functional.mse_loss(pred, target)
+                count = recorded.shape[0]
+                loss_sum += loss.item() * count
+                sq_sum += ((domain_action(policy, pred) - recorded) ** 2).mean().item() * count
+    finally:
+        policy.set_training_mode(True)
+    return loss_sum / n, float(th.sqrt(th.as_tensor(sq_sum / n)))
+
+
+def train_bc(args, buffer, obs_space, act_space, val_buffer=None) -> None:
     """Behavior cloning: imitate the recorded actions.
 
     Uses the policy's own objective. A Gaussian policy (PPO) has a
     distribution over actions, so it maximises the log-likelihood of the
     recorded actions. A deterministic policy (TD3) has no distribution, so it
     regresses its action output onto the recorded actions (MSE) instead.
+
+    When ``val_buffer`` is given, the same loss and RMSE are also measured on
+    it (the held-out split) every ``--log-every`` steps and once at the end,
+    so the printed numbers say how well the policy generalises rather than how
+    well it memorised the training episodes.
     """
     MODEL, POLICY = ALGOS[args.algo]
     print(f"Training config: {MODEL} {POLICY}")
@@ -112,11 +173,28 @@ def train_bc(args, buffer, obs_space, act_space) -> None:
                            verbose=0, device=args.device)
     policy = model.policy
     policy.to(args.device)
-    optimizer = th.optim.Adam(policy.parameters(), lr=args.lr)
-    policy.set_training_mode(True)
     # PPO policies expose a Gaussian distribution; TD3 is deterministic and
     # only has forward(), so the cloning objective differs
     stochastic = hasattr(policy, "get_distribution")
+    # weight decay on the deterministic (TD3) policy: its tanh actor drifts to
+    # the action bounds, where its gradient is exactly zero and it stops
+    # learning; decay is the term that still acts there (see DEFAULT_WEIGHT_DECAY)
+    optimizer = th.optim.Adam(
+        policy.parameters(), lr=args.lr,
+        weight_decay=0.0 if stochastic else args.weight_decay)
+    policy.set_training_mode(True)
+
+    def val_report():
+        """The held-out loss and RMSE, or an empty string without a split."""
+        if val_buffer is None:
+            return ""
+        loss, rmse = _eval_metrics(policy, val_buffer, stochastic, args.device)
+        return f"  | val loss={loss:.4f}  val rmse={rmse:.4f}"
+
+    if val_buffer is not None:
+        print(f"[bc] holding out {val_buffer.size()} transitions "
+              "for validation")
+        print(f"[bc] step {0:7d}/{args.steps}  {val_report()}")
 
     step = 0
     try:
@@ -124,37 +202,42 @@ def train_bc(args, buffer, obs_space, act_space) -> None:
             batch = buffer.sample(args.batch_size)
             obs = _move(batch.observations, args.device)
             actions = batch.actions.to(args.device)
+            target = action_target(policy, actions)
             if stochastic:
                 dist = policy.get_distribution(obs)
-                log_prob = dist.log_prob(actions)
+                log_prob = dist.log_prob(target)
                 # optional entropy bonus keeps the policy from collapsing early
                 entropy = dist.entropy()
                 loss = -log_prob.mean() - args.entropy_coef * entropy.mean()
                 pred = dist.mode()
             else:
                 pred = policy.forward(obs, deterministic=True)
-                loss = th.nn.functional.mse_loss(pred, actions)
+                loss = th.nn.functional.mse_loss(pred, target)
 
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
 
             if step % args.log_every == 0:
-                # rmse between the policy's mean action and the human's, in
-                # normalized action units ([-1, 1])
-                rmse = th.sqrt(((pred - actions) ** 2).mean()).item()
+                # rmse between the action the policy would send to the game and
+                # the recorded one, in the env's action units
+                rmse = th.sqrt(((domain_action(policy, pred) - actions) ** 2).mean()).item()
                 if stochastic:
                     print(f"[bc] step {step:7d}/{args.steps}  "
                           f"nll={-log_prob.mean().item():.4f}  "
-                          f"entropy={entropy.mean().item():.4f}  rmse={rmse:.4f}")
+                          f"entropy={entropy.mean().item():.4f}  rmse={rmse:.4f}"
+                          f"{val_report()}")
                 else:
                     print(f"[bc] step {step:7d}/{args.steps}  "
-                          f"mse={loss.item():.4f}  rmse={rmse:.4f}")
+                          f"mse={loss.item():.4f}  rmse={rmse:.4f}"
+                          f"{val_report()}")
     except KeyboardInterrupt:
         out = _save(model, _out_path(args, step))
+        print(f"[bc] final validation{val_report()}")
         print(f"[bc] interrupted at step {step}; resume with "
               f"--init {out} --steps <remaining>")
         return
+    print(f"[bc] final validation{val_report()}")
     _save(model, _out_path(args))
 
 
@@ -175,16 +258,39 @@ def _save(model, out) -> Path:
     return out
 
 
+def _validation_buffer(args, data_dir, use_beams: bool, frames: int):
+    """A replay buffer of the held-out split, or None when there is none.
+
+    A dataset with no ``train/`` + ``validation/`` subdirectories has nothing
+    to hold out, and when the user trains on the eval split itself
+    (``--split validation --val-split validation``) the two would be the same
+    episodes, so the evaluation is skipped rather than leaking."""
+    split = args.val_split
+    if args.no_val or not split:
+        return None
+    splits = {sub.name for sub in split_subdirs(data_dir)}
+    if split not in splits:
+        print(f"[bc] no {split}/ split in {data_dir}: reporting training "
+              "numbers only")
+        return None
+    if (args.split or "train") == split:
+        print(f"[bc] training on the {split} split: nothing left to validate "
+              "against")
+        return None
+    val_dataset = load_dataset(data_dir, split=split)
+    return build_replay_buffer(val_dataset, use_beams=use_beams, frames=frames)
+
+
 def cmd_offline(args) -> None:
     args.steps = args.steps or DEFAULT_STEPS[args.algo]
     use_beams = args.beams
     frames = args.frames
-    dataset, _ = load_training_dataset(args)
-    # SB3 behavior cloning: the observation is the dataset's channels (the
-    # BEV image by default, or the 20 beams with --beams), each step seen as
-    # the last ``frames`` frames of every channel
-    buffer = build_replay_buffer(dataset, use_beams=use_beams,
-                                 device=args.device, frames=frames)
+    dataset, data_dir = load_training_dataset(args)
+    # SB3 behavior cloning: the observation is the dataset's channels (the BEV
+    # image by default, the 20 beams with --beams), each step seen as the last
+    # ``frames`` frames of every channel
+    buffer = build_replay_buffer(dataset, use_beams=use_beams, frames=frames)
     obs_space = stacked_space(beams_space(dataset.observation_space, use_beams),
-                              frames)
-    train_bc(args, buffer, obs_space, dataset.action_space)
+                             frames)
+    val_buffer = _validation_buffer(args, data_dir, use_beams, frames)
+    train_bc(args, buffer, obs_space, dataset.action_space, val_buffer)

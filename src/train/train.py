@@ -1,6 +1,3 @@
-# https://stable-baselines3.readthedocs.io/en/v2.9.0/guide/callbacks.html
-# https://pythonprogramming.net/saving-and-loading-reinforcement-learning-stable-baselines-3-tutorial/
-# install env before with ../venv/bin/pip install -e src/env/gymnasium
 """Train the drift policy.
 
 The single entry point for all training work; one subcommand per mode:
@@ -12,7 +9,8 @@ completes normally. ``--algo td3`` switches to off-policy TD3 (replay buffer,
 deterministic policy, exploration via ``--action-noise``); ``--init`` starts
 from a saved model (e.g. a BC warm start). Replay recording is off by default
 (replays are for human mode); ``--replays`` records the game's native ``.rpl``
-replay per episode.
+replay per episode. ``--distance-cap-kmh`` limits how much route progress one
+step can be credited for (default 50 kph worth, 0.69 m; ``0`` removes the cap).
 
     python train.py online
     python train.py online --timesteps 500000 --resume-from best --replays
@@ -29,14 +27,17 @@ pass the remaining steps in ``--steps``).
 The observation is the env's float channels plus the LiDAR BEV image and the
 route channels (next/attack/turns - the delta to the next route waypoint,
 the attack angle, and the upcoming route turns; the default). ``--beams``
-observes the 20 derived ultrasonic beams instead of the BEV image,
+observes the 20 derived ultrasonic beams instead of the BEV image - a policy
+reads one or the other, never both, since the beams come from the image.
 ``--no-route-obs`` (online) drops the route channels, and ``--frames N`` adds
 frame history: every channel carries the last N frames (SB3's VecFrameStack;
 the count is saved in the model, so ``drive`` picks it up by itself). ``--ai-data`` also
 trains on the synthetic AI driving data (``data/ai``, collected with
 ``data.collect --ai``). A split dataset (one split into ``train/`` and
 ``validation/`` by ``data.curate split``) trains on its ``train`` split by
-default; ``--split`` selects another one.
+default; ``--split`` selects another one. Offline training also reports the
+loss and action RMSE of the held-out ``--val-split`` (default ``validation``)
+alongside the training numbers; ``--no-val`` turns that off.
 
     python train.py offline --data data
     python train.py offline --data data --ai-data
@@ -67,12 +68,13 @@ The implementation is split into submodules - commands/ (one module per
 subcommand: online, offline, drive, bootstrap) and common.py (shared
 helpers). The 20-beam observation lives in the env package
 (beamng_tech_env/wrappers.py). This file only parses the CLI and dispatches.
+
+Further reading on the SB3 callbacks and checkpointing used here:
+https://stable-baselines3.readthedocs.io/en/v2.9.0/guide/callbacks.html
 """
 import argparse
 import sys
 from pathlib import Path
-
-import torch as th
 
 # Make the sibling ``data`` package (and this package, for the submodules)
 # importable no matter where this is run from.
@@ -80,11 +82,17 @@ _SRC = str(Path(__file__).resolve().parent.parent)
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from train.common import DEFAULT_EVAL_FREQ, DEFAULT_STEPS
 from train.commands.bootstrap import cmd_bootstrap
+from train.commands.distill import cmd_distill
 from train.commands.drive import cmd_drive
 from train.commands.offline import cmd_offline
 from train.commands.online import cmd_online
+from train.common import (
+    DEFAULT_EVAL_FREQ,
+    DEFAULT_STEPS,
+    DEFAULT_WEIGHT_DECAY,
+    default_device,
+)
 
 
 def main() -> None:
@@ -111,20 +119,61 @@ def main() -> None:
                    help="PPO-only entropy bonus coefficient; a small positive "
                         "value keeps exploration up so the policy can escape the "
                         "spawn stall (default: 0.0, the SB3 default)")
+    p.add_argument("--action-std", type=float, default=None,
+                   help="PPO-only: std of the Gaussian action distribution. The "
+                        "steering and gear axes live in [0, 1], so SB3's "
+                        "default of 1.0 clips nearly every action to a bound and "
+                        "the policy spends its time saturated at full lock; "
+                        "0.25-0.5 keeps exploration inside the range (unset = "
+                        "SB3's default)")
+    p.add_argument("--lr", type=float, default=None,
+                   help="PPO-only: learning rate (unset = SB3's 3e-4, which is "
+                        "also what a resumed checkpoint carries)")
+    p.add_argument("--n-epochs", type=int, default=None,
+                   help="PPO-only: passes over each rollout before the next one "
+                        "is collected. Many passes over one rollout drift the "
+                        "policy far past the clip range; unset = SB3's 5, or "
+                        "whatever the resumed checkpoint recorded")
     p.add_argument("--init", type=str, default=None,
                    help="optional path to an SB3 model to start from (e.g. a "
                         "BC model); takes priority over --resume-from")
-    p.add_argument("--train-freq", type=int, default=4,
-                   help="TD3-only: one gradient step every N env steps "
-                        "(default: 4). SB3's default of one update per episode "
-                        "is far too infrequent for a ~20 FPS sim")
+    p.add_argument("--train-freq", type=int, default=1,
+                   help="TD3-only: run one batch of gradient updates every N env "
+                        "steps (default: 1, SB3's default: an update per step)")
+    p.add_argument("--gradient-steps", type=int, default=1,
+                   help="TD3-only: batches sampled per update (default: 1)")
+    p.add_argument("--batch-size", type=int, default=1024,
+                   help="TD3-only: replay-buffer batch per gradient step "
+                        "(default: 1024, four times SB3's default)")
+    p.add_argument("--learning-starts", type=int, default=512,
+                   help="TD3-only: env steps of this run before the first "
+                        "gradient update. The replay buffer is not saved in a "
+                        "checkpoint, so a resumed run needs this warm-up to fill "
+                        "it (default: 512)")
     p.add_argument("--action-noise", type=float, default=0.1,
                    help="TD3-only: std of the exploration noise. TD3 is "
                         "deterministic, so this is its only way to explore "
                         "(default: 0.1; 0 = no exploration)")
+    p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY,
+                   help="TD3-only: weight decay on the actor and critic "
+                        "(default: 1e-3). TD3's actor ends in a tanh squashed "
+                        "into the action bounds, and maximising the critic drives "
+                        "its logits into the flat tail, where the tanh derivative "
+                        "is exactly 0 and the actor stops learning; decay is the "
+                        "one term that still acts there. 0 = SB3's behaviour")
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
+    p.add_argument("--distance-cap-kmh", type=float, default=None,
+                   help="the speed (kph) beyond which the route-progress reward "
+                        "stops growing: one step pays for at most the metres "
+                        "covered at that speed (default 50; 0 removes the cap)")
+    p.add_argument("--idle-spawn-chance", type=float, default=None,
+                   help="when an episode is cut because the car has been idling "
+                        "(mean reward under REWARD_MIN_PER_STEP for "
+                        "REWARD_WINDOW_SECONDS), the chance it also gives up its "
+                        "respawn pose and starts at a fresh waypoint (default "
+                        "0.05; 0 keeps the pose it stopped at)")
     p.add_argument("--no-route-obs", action="store_true",
                    help="don't add the route channels (next/attack/turns) to "
                         "the observation (they are on by default)")
@@ -146,6 +195,13 @@ def main() -> None:
                         "set, training uses a vector env with one ZeroMQ "
                         "client sub-env per host instead of a single local "
                         "game (launch each with host_game.py)")
+    p.add_argument("--device", type=str, default=default_device(),
+                   help="compute device (default: cuda if available, else cpu)")
+    p.add_argument("--buffer-size", type=int, default=None,
+                   help="TD3-only: replay buffer capacity (default: SB3's "
+                        "1,000,000). With --frames N every stored observation "
+                        "carries N frames, so the buffer costs N times as much "
+                        "memory: lower it if the GPU runs out of memory")
     p.set_defaults(func=cmd_online)
 
     p = sub.add_parser("offline",
@@ -161,6 +217,12 @@ def main() -> None:
                    help="dataset split to train on (e.g. train, validation); "
                         "default: the 'train' split when the dataset has "
                         "splits, else all episodes")
+    p.add_argument("--val-split", default="validation",
+                   help="split held out for the loss/action RMSE printed "
+                        "alongside the training numbers (default: validation)")
+    p.add_argument("--no-val", action="store_true",
+                   help="skip the held-out evaluation and print training "
+                        "numbers only")
     p.add_argument("--no-synthetic", action="store_true",
                    help="don't include the <data>/synthetic launch folder "
                         "(created by `data.curate synthetic`)")
@@ -171,12 +233,16 @@ def main() -> None:
                    help=f"gradient steps (default: per-algo, {DEFAULT_STEPS})")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY,
+                   help="TD3-only: weight decay on the cloned policy (default: "
+                        "1e-3), which keeps TD3's tanh actor from drifting into "
+                        "the saturated corner where it can no longer move")
     p.add_argument("--entropy-coef", type=float, default=0.0,
                    help="PPO-only entropy bonus coefficient (unused for TD3)")
     p.add_argument("--init", type=str, default=None,
                    help="optional path to an SB3 model to initialise from")
     p.add_argument("--out", type=str, default=None, help="where to save the model")
-    p.add_argument("--device", type=str, default="cuda" if th.cuda.is_available() else "cpu",
+    p.add_argument("--device", type=str, default=default_device(),
                    help="compute device (default: cuda if available, else cpu)")
     p.add_argument("--log-every", type=int, default=1000,
                    help="steps between progress prints")
@@ -203,8 +269,9 @@ def main() -> None:
                    help="reset seed for a reproducible spawn; with "
                         "--episodes > 1 each scenario uses seed + index "
                         "(default: random)")
-    p.add_argument("--device", type=str,
-                   default="cuda" if th.cuda.is_available() else "cpu")
+    p.add_argument("--device", type=str, default=default_device(),
+                   help="compute device for inference (default: cuda if "
+                        "available, else cpu)")
     p.add_argument("--debug-window", action="store_true",
                    help="show a live cv2 debug window (BEV + beams + "
                         "telemetry) on a background thread, so the agent "

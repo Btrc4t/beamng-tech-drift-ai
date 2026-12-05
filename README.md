@@ -96,32 +96,42 @@ USE_CUPY=0 uv run src/train/train.py online
 ## Commands
 
 Run all commands from the repo root (`drift-ai/`) after loading `env-drift-tools`.
-`$VENV_PATH` and `$BNG_HOME` come from that file.
+`$BNG_HOME` comes from that file; `uv run` uses the `.venv` that `uv sync` created.
 
 ### Training
 
 `train.py` is the single entry point for all training work, with one
-subcommand per mode. 
+subcommand per mode. Every subcommand runs on the GPU when torch can see one;
+`--device cpu` forces the CPU and `--device cuda:1` picks a specific card. For
+online TD3 the replay buffer lives on that device too, so a big
+`--buffer-size` or `--frames N` can outgrow the GPU's memory.
 
 - `online`  
 Runs PPO or TD3 against the live game; it resumes automatically from the newest checkpoint under `models/PPO/` or
 `models/TD3/`, and saves on interrupt or when an eval identifies the current model as the best model.  
 ```bash
 # online PPO (the default)
-"$VENV_PATH/bin/python" src/train/train.py online
-"$VENV_PATH/bin/python" src/train/train.py online --timesteps 500000 --resume-from best
+uv run src/train/train.py online
+uv run src/train/train.py online --timesteps 500000 --resume-from best
 
 # online TD3
-"$VENV_PATH/bin/python" src/train/train.py online --algo td3
+uv run src/train/train.py online --algo td3
 
 # evals run every 5 min of sim by default; each eval resets the shared game,
 # so a smaller --eval-freq also caps training episode length
-"$VENV_PATH/bin/python" src/train/train.py online --eval-freq 1000
+uv run src/train/train.py online --eval-freq 1000
 
 # continue an offline trained model online by using --init 
-"$VENV_PATH/bin/python" src/train/train.py online --algo td3 \
+uv run src/train/train.py online --algo td3 \
   --init models/bc/td3/human_steps100000.zip --steps 250000
 ```
+
+PPO's exploration and update rate are set with `--action-std`, `--ent-coef`, `--lr` and `--n-epochs`. A resumed or `--init` model keeps the hyperparameters recorded in its zip, so these are re-applied after the load: `--action-std` pins the std of the Gaussian action head, and `--ent-coef`, `--lr` and `--n-epochs` replace whatever an earlier run saved. A near-deterministic policy (std well under 0.1) makes PPO's ratio leave the clip range on the very first gradient step, so the surrogate loss saturates and the policy stops learning; `train/std`, `train/clip_fraction` and `train/approx_kl` in TensorBoard are the tell. An episode cut because the car has been idling for `REWARD_WINDOW_SECONDS` keeps its respawn pose by default; `--idle-spawn-chance` sets the (5%) probability that it instead starts the next episode at a fresh waypoint, and `host_game.py` takes the same flag for hosted games.
+
+TD3's actor ends in a tanh squashed into the action bounds, so it is trained with `--weight-decay 1e-3` by default: without decay the critic drives the actor's logits into the flat tail of the tanh, where its derivative is exactly zero, and the policy freezes on one action forever (an always-full-right steering policy is the usual symptom). `--weight-decay 0` restores SB3's default behaviour.
+
+
+`--train-freq` (default 1, SB3's default), `--gradient-steps`, `--batch-size` (default 1024) and `--buffer-size` (default: SB3's 1,000,000) set how often TD3 trains and on how much data; they are re-applied even when resuming, because SB3 otherwise restores the hyperparameters stored in the checkpoint. `--learning-starts` (default 512) is how many steps of the *current run* are collected before the first update: TD3 acts randomly during that warm-up, and since the replay buffer is not part of the checkpoint, a resumed run needs it to refill the buffer.
 
 - `offline`  
 Trains on a recorded dataset with no game: behavior cloning for PPO/TD3.  

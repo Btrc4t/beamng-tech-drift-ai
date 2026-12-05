@@ -3,14 +3,19 @@
 The observation is the env's float channels plus the LiDAR BEV image and the
 route channels (next/attack/turns, via RouteObsWrapper - the default);
 ``--beams`` swaps the BEV image for 20 derived ultrasonic beams,
-``--no-route-obs`` drops the route channels, and ``--frames N`` gives the policy
+``--no-route-obs`` drops
+the route channels, and ``--frames N`` gives the policy
 the last N frames of every channel (SB3's VecFrameStack, at the vec-env layer).
+``--distance-cap-kmh`` limits the route-progress reward to the metres a step
+covers at that speed (default 50 kph), so speeding past it earns nothing extra.
 
 ``train.py online``: resumes automatically from the newest checkpoint under
 ``models/<ALGO>/``, and saves the latest weights on interrupt or when the run
 completes normally. ``--algo td3`` switches to off-policy TD3 (replay buffer,
 deterministic policy, exploration via ``--action-noise``); ``--init`` starts
-from a saved model (e.g. a BC warm start).
+from a saved model (e.g. a BC warm start) and builds the env in that model's own
+observation layout, so a distilled student can be resumed without repeating its
+``--beams``/``--frames``.
 
 ``--endpoints host:port,...`` trains against N game hosts in parallel (a
 vector env with one ZeroMQ client sub-env per host; each host runs
@@ -22,17 +27,32 @@ in that mode.
 from datetime import datetime
 from pathlib import Path
 
+# Importing the package registers the env id used by gym.make below.
+import beamng_tech_env  # noqa: F401
 import gymnasium as gym
 import numpy as np
+from beamng_tech_env.core.constants import (
+    DEFAULT_STEERING_WHEEL_LOCK,
+    STEERING_AXES,
+    steering_position_from_action,
+)
+from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
 from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecEnvWrapper
-# Importing the package registers the env id used by gym.make below.
-import beamng_tech_env  # noqa: F401
 
-from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
-from train.common import (ALGOS, DEFAULT_EVAL_FREQ, REPLAY_PREFIX, ResumeFrom,
-                          find_latest_model, frame_stack)
+from train.common import (
+    ALGOS,
+    REPLAY_PREFIX,
+    ResumeFrom,
+    _model_action_dim,
+    apply_weight_decay,
+    find_latest_model,
+    frame_stack,
+    model_obs_space,
+    observation_layout,
+    online_flags,
+)
 
 
 def _bev_frame(bev) -> np.ndarray:
@@ -106,6 +126,41 @@ class RewardComponentsCallback(BaseCallback):
         if replay_path:
             writer.add_text("episode/replay", replay_path, step)
 
+    def _log_actions(self, step) -> None:
+        """Log what the policy commanded this step, steering especially.
+
+        SB3 clips continuous actions to the action space bounds, so a policy
+        that drives both steering axes to 1.0 saturates the pair and nets out to
+        a centred wheel. The two axes and their difference make that visible in
+        TensorBoard alongside the decoded wheel angle; the observed wheel angle
+        next to them shows whether the command actually reached the car.
+        """
+        actions = self.locals.get("clipped_actions")
+        if actions is None:
+            actions = self.locals.get("actions")
+        if actions is None:
+            return
+        lock = getattr(self.env, "steering_wheel_lock", None) or DEFAULT_STEERING_WHEEL_LOCK
+        decoded, lefts, rights, ratios = [], [], [], []
+        for action in np.asarray(actions, float):
+            left, right = action[:STEERING_AXES]
+            decoded.append(steering_position_from_action(action[:STEERING_AXES], lock))
+            lefts.append(float(left))
+            rights.append(float(right))
+            ratios.append(abs(float(right) - float(left)))
+        self._tb_writer.add_scalar("action/steering_deg", float(np.mean(decoded)), step)
+        self._tb_writer.add_scalar("action/steering_left", float(np.mean(lefts)), step)
+        self._tb_writer.add_scalar("action/steering_right", float(np.mean(rights)), step)
+        self._tb_writer.add_scalar("action/steering_ratio", float(np.mean(ratios)), step)
+        self._tb_writer.add_scalar("action/steering_full_left",
+                                   float(np.mean([d <= -0.9 * lock for d in decoded])), step)
+        self._tb_writer.add_scalar("action/steering_full_right",
+                                   float(np.mean([d >= 0.9 * lock for d in decoded])), step)
+        obs = self.locals.get("new_obs")
+        if isinstance(obs, dict) and "steering" in obs:
+            self._tb_writer.add_scalar("obs/steering",
+                                       float(np.mean(np.asarray(obs["steering"], float))), step)
+
     def _on_step(self) -> bool:
         if self._tb_writer is None:
             self._tb_writer = next(
@@ -116,6 +171,7 @@ class RewardComponentsCallback(BaseCallback):
         if self._tb_writer is None:
             return True
         step = self.model.num_timesteps
+        self._log_actions(step)
         if self._is_vec:
             # one _last_info per sub-env; log the mean of each reward
             # component across the games (BEV images and replays are
@@ -333,21 +389,158 @@ def _action_dim(env):
 def _online_model_kwargs(args, env, log_dir) -> dict:
     """Constructor kwargs for the online model, per algorithm.
 
-    PPO takes an entropy bonus. TD3 is deterministic, so it instead needs an
-    exploration noise (its only way to explore) and a train_freq: the SB3
-    default of one update per episode is far too infrequent for a ~20 FPS sim.
+    PPO takes an entropy bonus, a learning rate, a number of passes over each
+    rollout, and a batch of steps per iteration. TD3 is
+    deterministic, so it instead needs an exploration noise (its only way to
+    explore) and an update rate: train_freq decides how often a batch is drawn
+    from the replay buffer. SB3 rejects n_steps > 1 for a Dict observation
+    space, which this env is, so TD3 keeps n_steps at 1 and gets its updates
+    from train_freq instead.
     """
-    kwargs = dict(verbose=1, tensorboard_log=log_dir, n_steps=300)
+    kwargs = dict(verbose=1, tensorboard_log=log_dir)
     if args.algo == "ppo":
+        kwargs["n_steps"] = 300
         kwargs["ent_coef"] = args.ent_coef
+        if args.lr:
+            kwargs["learning_rate"] = args.lr
+        if args.n_epochs:
+            kwargs["n_epochs"] = args.n_epochs
+        if args.action_std:
+            # the steering and gear axes live in [0, 1], so the exploration std
+            # should stay inside that range; SB3's default of 1.0 clips nearly
+            # every action to a bound (see constants.steering_position_from_action)
+            kwargs["policy_kwargs"] = {"log_std_init": float(np.log(args.action_std))}
     else:
         kwargs["train_freq"] = (args.train_freq, "step")
+        kwargs["gradient_steps"] = args.gradient_steps
+        kwargs["batch_size"] = args.batch_size
+        if args.buffer_size:
+            kwargs["buffer_size"] = args.buffer_size
+        kwargs["learning_starts"] = args.learning_starts
+        if args.weight_decay:
+            kwargs["policy_kwargs"] = {
+                "optimizer_kwargs": {"weight_decay": args.weight_decay}}
         if args.action_noise > 0:
             from stable_baselines3.common.noise import NormalActionNoise
             dim = _action_dim(env)
             kwargs["action_noise"] = NormalActionNoise(
                 mean=np.zeros(dim), sigma=np.full(dim, args.action_noise))
     return kwargs
+
+
+def _loaded_model_kwargs(args) -> dict:
+    """Hyperparameters to force back in when a checkpoint is loaded.
+
+    SB3's ``load`` restores every hyperparameter from the zip, so a resumed or
+    initialised model keeps the update rate, batch size and replay buffer it was
+    saved with however the CLI was invoked. Passing them as load kwargs puts
+    them in place before the replay buffer and the optimiser are rebuilt, so
+    they survive even when the checkpoint recorded different values.
+    """
+    if args.algo == "ppo":
+        kwargs = {"ent_coef": args.ent_coef}
+        if args.lr:
+            kwargs["learning_rate"] = args.lr
+        if args.n_epochs:
+            kwargs["n_epochs"] = args.n_epochs
+        return kwargs
+    kwargs = {"train_freq": (args.train_freq, "step"),
+              "gradient_steps": args.gradient_steps,
+              "batch_size": args.batch_size}
+    if args.buffer_size:
+        kwargs["buffer_size"] = args.buffer_size
+    return kwargs
+
+
+def _apply_learning_starts(model, args) -> None:
+    """Make TD3's warm-up count from the start of this run.
+
+    SB3 compares ``learning_starts`` to the model's cumulative timestep count,
+    which a resumed checkpoint carries over, so offsetting it by that count is
+    what makes the warm-up run-relative. The replay buffer is not stored in the
+    checkpoint, so those steps are also the only data the first updates have.
+    """
+    if args.algo != "td3":
+        return
+    model.learning_starts = model.num_timesteps + args.learning_starts
+    print(f"TD3: one update every {args.train_freq} env steps "
+          f"({args.gradient_steps} gradient steps, batch {args.batch_size}), "
+          f"buffer {model.buffer_size}, learning starts "
+          f"{args.learning_starts} steps into this run")
+
+
+def _apply_action_std(model, args) -> None:
+    """Pin a loaded PPO model's exploration std.
+
+    ``policy_kwargs`` only apply when the policy is built, so a resumed
+    checkpoint keeps whatever std it grew to; overwriting it here lets a run
+    bring a saturated policy's exploration back inside the action bounds.
+    """
+    if args.algo != "ppo" or not args.action_std:
+        return
+    log_std = getattr(model.policy, "log_std", None)
+    if log_std is None:
+        return
+    log_std.data.fill_(float(np.log(args.action_std)))
+    print(f"action std set to {args.action_std:g}")
+
+
+def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int):
+    """The observation layout an ``--init`` model needs, reconciled with the flags.
+
+    SB3 refuses to bind a model to an env whose observation space differs from
+    the one saved in its zip, so the wrappers have to match the model. A layout
+    the flags never mention is taken from the model (the way ``drive`` reads its
+    env off the model); a flag that contradicts it stops the run with the flags
+    that fit, instead of failing later inside SB3 with a raw space diff.
+    """
+    from beamng_tech_env.envs.base import make_action_space, make_observation_space
+
+    space = model_obs_space(args.init)
+    if space is None:
+        # the zip carries no readable space: let SB3's own check decide
+        return use_beams, use_route_obs, frames
+    model_beams, model_route, model_frames = observation_layout(
+        space, make_observation_space())
+    problems = []
+
+    if model_beams != use_beams:
+        if use_beams:
+            problems.append("it observes the BEV image, this run observes the "
+                            "beams (--beams)")
+        else:
+            use_beams = True
+            print(f"{args.init} observes the beams: running with --beams")
+    if model_route != use_route_obs:
+        if use_route_obs:
+            use_route_obs = False
+            print(f"{args.init} has no route channels: running with "
+                  "--no-route-obs")
+        else:
+            problems.append("it observes the route channels, this run drops "
+                            "them (--no-route-obs)")
+    if model_frames != frames:
+        if frames == 1:
+            frames = model_frames
+            print(f"{args.init} consumes {model_frames} frames: stacking "
+                  f"--frames {model_frames}")
+        else:
+            problems.append(f"it consumes {model_frames} frames, this run "
+                            f"stacks {frames} (--frames {model_frames})")
+
+    model_action_dim = _model_action_dim(args.init)
+    if (model_action_dim is not None
+            and model_action_dim != int(make_action_space().shape[0])):
+        problems.append(f"its action space has {model_action_dim} dims, this "
+                        "env has a different action vocabulary")
+
+    if problems:
+        raise SystemExit(
+            f"{args.init} cannot be loaded into this run: " + "; ".join(problems)
+            + "\ntrain it with: train.py online "
+            + online_flags(args.algo, model_beams, model_route, model_frames)
+        )
+    return use_beams, use_route_obs, frames
 
 
 def cmd_online(args) -> None:
@@ -362,6 +555,11 @@ def cmd_online(args) -> None:
     use_beams = args.beams
     use_route_obs = not args.no_route_obs
     frames = args.frames
+    if args.init:
+        # the env is built before the model loads, so the model's own layout has
+        # to be read off its zip first (see _match_init_layout)
+        use_beams, use_route_obs, frames = _match_init_layout(
+            args, use_beams, use_route_obs, frames)
 
     def _wrap_sub_env(env):
         if use_route_obs:
@@ -369,7 +567,8 @@ def cmd_online(args) -> None:
             # (next/attack/turns)
             env = RouteObsWrapper(env)
         if use_beams:
-            # the legacy observation swaps the BEV image for 20 ultrasonic beams
+            # the beams observation swaps the BEV image for 20 ultrasonic beams;
+            # a policy reads one or the other, never both
             env = BeamsWrapper(env)
         return env
 
@@ -385,8 +584,13 @@ def cmd_online(args) -> None:
                            (args.debug_window, "--debug-window")):
             if flag:
                 print(f"{name} is ignored in vector mode")
+        if args.idle_spawn_chance is not None:
+            print("--idle-spawn-chance is a host-side flag: set it on each "
+                  "host_game.py instead")
     else:
-        env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human")
+        env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human",
+                       distance_cap_kmh=args.distance_cap_kmh,
+                       idle_spawn_chance=args.idle_spawn_chance)
         env = _wrap_sub_env(env)
         inner_env = env  # gym.make's wrapper; the callback unwraps it to the raw env
         env = Monitor(env, filename=str(log_dir / "monitor.csv"))
@@ -424,33 +628,38 @@ def cmd_online(args) -> None:
         inner_env, record_replays=bool(args.replays and endpoints is None),
         replay_prefix=REPLAY_PREFIX)
 
-    # resume only from a checkpoint whose observation space matches this run's
-    # (a different layout - beams vs the BEV image - would fail SB3's load-time
-    # space check); None -> train from scratch
+    # resume only from a checkpoint whose spaces match this run's (a different
+    # observation layout - beams vs the BEV image - or a different action layout
+    # - the old steering vocabulary - would fail SB3's load-time space check);
+    # None -> train from scratch
     prev_model = find_latest_model(models_dir.parent, ResumeFrom(args.resume_from),
-                                   observation_space=env.observation_space)
+                                   observation_space=env.observation_space,
+                                   action_space=env.action_space)
     save_callback = SaveOnInterruptCallback(models_dir / "last_model.zip", verbose=1)
     if args.init:
         # explicit starting point (e.g. a BC model); the critic starts fresh
         # but the actor carries over
         print(f"Initialising from {args.init}")
-        model = MODEL.load(args.init, env=env, verbose=1, device='cpu')
+        model = MODEL.load(args.init, env=env, verbose=1, device=args.device,
+                           **_loaded_model_kwargs(args))
         model.tensorboard_log = log_dir
+        _apply_action_std(model, args)
         learn_kwargs = dict(reset_num_timesteps=False)
     elif prev_model is not None:
         print(f"Resuming from {prev_model}")
-        model = MODEL.load(prev_model, env=env, verbose=1, device='cpu')
+        model = MODEL.load(prev_model, env=env, verbose=1, device=args.device,
+                           **_loaded_model_kwargs(args))
         # learn() configures its own tensorboard logger from tensorboard_log;
         # with reset_num_timesteps=False it continues into the newest run dir.
         model.tensorboard_log = log_dir
-        if args.algo == "ppo" and args.ent_coef != model.ent_coef:
-            model.ent_coef = args.ent_coef
-            print(f"ent_coef overridden to {args.ent_coef:g}")
+        _apply_action_std(model, args)
         learn_kwargs = dict(reset_num_timesteps=False)
     else:
         print("No saved checkpoint found; training from scratch (last resort)")
-        model = MODEL(POLICY, env, **_online_model_kwargs(args, env, log_dir), device='cpu')
+        model = MODEL(POLICY, env, **_online_model_kwargs(args, env, log_dir),
+                      device=args.device)
         learn_kwargs = dict()
+    _apply_learning_starts(model, args)
     if args.init or prev_model is not None:
         # a loaded model inherits its hyperparameters from the zip; the saved
         # action_noise is a VectorizedActionNoise tied to the env count at save
@@ -467,6 +676,9 @@ def cmd_online(args) -> None:
                 NormalActionNoise(mean=np.zeros(dim),
                                   sigma=np.full(dim, args.action_noise))
                 if args.action_noise > 0 else None)
+            # the checkpoint carries its own optimiser state, so a model saved
+            # without decay would keep training without it
+            apply_weight_decay(model, args.weight_decay)
     try:
         callbacks = [callback for callback in (eval_callback, reward_callback,
                                                save_callback)
