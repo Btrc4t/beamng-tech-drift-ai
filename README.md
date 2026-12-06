@@ -161,6 +161,24 @@ uv run src/train/train.py drive \
 Makes an offline trained model ready to continue training online by copying between directory structures which are normally separate between `online` and `offline` modes.  
 An alternative for doing this is using `--init`.  
 
+- `distill`  
+Runs a saved policy in the game and trains a smaller or differently-typed student on its actions, one state at a time. The student drives by default, so it is taught the states it actually reaches (`--student-mix 0` makes the teacher drive instead). TD3 into PPO and PPO into TD3 both work: what is copied is behaviour, not weights.  
+```bash
+uv run src/train/train.py distill \
+  --teacher models/bc/td3/human_steps100000.zip --algo ppo --arch 32 32
+```
+The student is saved under `models/<STUDENT>/` like an online run, so `online --algo <student>` resumes from it for RL fine-tuning. Each episode is routed to a random waypoint, so the student is labelled on many different routes; `--fixed-route` plans every one toward the farthest waypoint instead.
+
+Teacher and student do not have to observe the same way: `--dest-obs beams|bev` sets what the student is trained on (default: the teacher's own layout), and the teacher's channels are re-derived from the student's observation - a beams-only teacher gets its beams from the same BEV frames the student is looking at. SB3 runs a CNN feature extractor over any image-shaped channel, so a beams-only policy can teach a convolutional student (the frame count comes from the teacher's saved space):
+
+```bash
+uv run src/train/train.py distill \
+  --teacher models/TD3/2026.12.06-23.30/best_model.zip \
+  --algo ppo --dest-obs bev --arch 128 64 --student-std 0.1
+```
+The distilled student keeps the layout you chose, so fine-tuning it needs the same one: `online --algo ppo` for an image student, `online --algo ppo --beams` for a beams one. `online --init <model.zip>` reads that layout off the model itself, so `--beams`, `--no-route-obs` and `--frames` are applied for you, and a flag that contradicts the model stops the run with the flags that fit instead of failing inside SB3.
+
+
 
 
 

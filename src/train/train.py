@@ -54,6 +54,22 @@ way to do the BC -> online warm start.
     python train.py bootstrap --algo td3
     python train.py online --algo td3
 
+``distill`` - shrink a saved policy by imitating it in the live game. The
+teacher labels every observation with the action it would take and a student
+(smaller, and possibly the other algorithm: TD3 into PPO or PPO into TD3) is
+cloned onto those labels. The student drives by default, so it is taught the
+states it actually reaches (``--student-mix 0`` makes the teacher drive
+instead). ``--dest-obs beams|bev`` sets what the student observes (default: the
+teacher's own layout) and the teacher's channels are re-derived from it, so a
+beams-only policy can distil into a convolutional student and vice versa. The
+student lands in ``models/<STUDENT>/`` so ``online`` can resume from it for RL
+fine-tuning.
+
+    python train.py distill --teacher models/bc/td3/human_steps140000.zip \
+        --algo ppo --arch 32 32 --steps 100000
+    python train.py distill --teacher models/TD3/.../best_model.zip \
+        --algo ppo --dest-obs bev --arch 128 64
+
 ``drive`` - drive the game with a saved model (SB3 .zip) and report the reward
 for each episode. The env is wrapped to match the model's observation (the
 route channels and/or the 20 beams instead of the BEV, and the frame stacking
@@ -286,6 +302,72 @@ def main() -> None:
                    help="BC model to bootstrap (default: the newest under "
                         "models/bc/<algo>/)")
     p.set_defaults(func=cmd_bootstrap)
+
+    p = sub.add_parser("distill",
+                       help="distil a saved model into a smaller one, live")
+    p.add_argument("--teacher", required=True,
+                   help="the model to imitate (SB3 .zip, PPO or TD3)")
+    p.add_argument("--algo", choices=["ppo", "td3"], default="td3",
+                   help="student algorithm; the teacher's own is fine, and the "
+                        "other one works too (default: td3)")
+    p.add_argument("--arch", type=int, nargs="+", default=None,
+                   help="student MLP widths, e.g. --arch 32 32 (default: the "
+                        "widths the teacher actually has)")
+    p.add_argument("--dest-obs", choices=["beams", "bev"], default=None,
+                   help="the observation the student is trained on: the 20 "
+                        "derived ultrasonic beams or the LiDAR BEV image (SB3 "
+                        "runs a CNN over the image). Default: whatever the "
+                        "teacher itself observes. The teacher's own channels are "
+                        "re-derived from the student's layout, so a beams-only "
+                        "teacher can teach a convolutional student and the other "
+                        "way round")
+    p.add_argument("--distance-cap-kmh", type=float, default=None,
+                   help="the speed (kph) beyond which the route-progress reward "
+                        "stops growing (default 50; 0 removes the cap)")
+    p.add_argument("--idle-spawn-chance", type=float, default=None,
+                   help="chance that an episode cut by the reward floor starts "
+                        "the next one at a fresh waypoint instead of respawning "
+                        "where it stalled (default 0.05)")
+    p.add_argument("--fixed-route", action="store_true",
+                   help="route every episode to the farthest waypoint instead "
+                        "of drawing a random goal, so consecutive episodes "
+                        "repeat the same route (default: a different route "
+                        "each episode)")
+    p.add_argument("--steps", type=int, default=100_000,
+                   help="env steps to drive while distilling")
+    p.add_argument("--student-mix", type=float, default=1.0,
+                   help="probability the student drives the game (1 = DAgger, "
+                        "the student's own states get labelled; 0 = the teacher "
+                        "drives and the student only watches)")
+    p.add_argument("--student-std", type=float, default=0.1,
+                   help="how far the untrained student explores when it drives "
+                        "(PPO action std / TD3 action noise; 0 = act exactly as "
+                        "the copied policy does)")
+    p.add_argument("--train-freq", type=int, default=1,
+                   help="one gradient step every N env steps (default: 1)")
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY,
+                   help="weight decay on the student's cloned weights (default: "
+                        "1e-3), which keeps a TD3 student's tanh actor out of the "
+                        "saturated corner where it can no longer move")
+    p.add_argument("--memory", type=int, default=20_000,
+                   help="size of the rolling label buffer on the CPU; with "
+                        "--frames N every stored observation carries N frames, "
+                        "so it costs N times the memory")
+    p.add_argument("--log-every", type=int, default=500,
+                   help="steps between progress prints")
+    p.add_argument("--seed", type=int, default=None,
+                   help="seed for which steps the student gets to drive")
+    p.add_argument("--init", type=str, default=None,
+                   help="optional student checkpoint to start from")
+    p.add_argument("--out", type=str, default=None, help="where to save the student")
+    p.add_argument("--device", type=str, default=default_device(),
+                   help="compute device (default: cuda if available, else cpu)")
+    p.add_argument("--debug-window", action="store_true",
+                   help="show a live cv2 debug window (BEV + beams + telemetry) "
+                        "on a background thread (needs a display)")
+    p.set_defaults(func=cmd_distill)
 
     args = parser.parse_args()
     args.func(args)
