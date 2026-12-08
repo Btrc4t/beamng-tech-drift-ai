@@ -89,7 +89,6 @@ from beamng_tech_env.core.roads import (
 )
 from beamng_tech_env.core.rpl import RplTrajectory, game_save_dir, quat_to_axes
 from beamng_tech_env.wrappers import (
-    beam_traced_bev,
     neutral_route_obs,
     route_channels,
 )
@@ -469,12 +468,9 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         lidar = (
             bev_in[i] if bev_in is not None else ((1.0 - road) * 255.0).astype(np.uint8)[None, ...]
         )
-        # the corrected LiDAR BEV, traced by the beams: the space behind every
-        # surface a beam hits reads as an obstacle, exactly as the live env
-        # builds it (core.rig.get_obs); the road grid this loop already has is
-        # handed to the trace so only the road that reaches the car is left
-        # unpainted
-        bev.append(to_cpu(beam_traced_bev(correct_lidar_bev(lidar, road), road)))
+        # the corrected LiDAR BEV, exactly as the live env builds it
+        # (core.rig.get_obs): the road-corrected grid, nothing painted behind it
+        bev.append(to_cpu(correct_lidar_bev(lidar, road)))
         action_hist.append(action)
         reward_hist.append(reward)
         info_hist.append({"reward_components": comps, "applied_action": action})
