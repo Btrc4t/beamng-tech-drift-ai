@@ -1153,9 +1153,13 @@ def test_compute_reward_multipliers():
     total, comps = compute_reward(0.5, 0.016, 0.0, 0.0, offroad=True)
     assert comps["drift_reward"] == pytest.approx(0.004)
     assert total == 0.0
-    # a total just above the deadband survives the off-road scaling
-    total, _ = compute_reward(0.5, 0.02, 0.0, 0.0, offroad=True)
-    assert total == pytest.approx(REWARD_DEADBAND)
+    # a total above the deadband survives the off-road scaling: drift 0.12 ->
+    # 0.03 reward, scaled to 0.006, just over REWARD_DEADBAND
+    total, _ = compute_reward(0.5, 0.12, 0.0, 0.0, offroad=True)
+    assert total == pytest.approx(REWARD_DEADBAND + 0.001)
+    # the same scaling one notch smaller lands inside the deadband
+    total, _ = compute_reward(0.5, 0.09, 0.0, 0.0, offroad=True)
+    assert total == 0.0
 
 
 def test_compute_reward_reversing():
