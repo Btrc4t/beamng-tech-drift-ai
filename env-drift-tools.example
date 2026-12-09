@@ -10,7 +10,3 @@
 # repo root; it needs no path here.
 
 export BNG_HOME=~/Projects/BeamNG.tech.v0.39.4.0
-
-# cupy is useful when you have more than one GPU, helps process the observation
-# space faster
-export USE_CUPY=false

@@ -61,7 +61,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from beamng_tech_env.core.array import to_cpu
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ANGLE_MAX,
@@ -330,7 +329,7 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         if drift["airSpeed"] <= 1.0:  # mirrors rig.get_obs
             acc = np.zeros(3, dtype=np.float32)
             angvel = np.zeros(3, dtype=np.float32)
-        acc, angvel = to_cpu(acc), to_cpu(angvel)
+        acc, angvel = acc, angvel
         prev_state = state_snapshot(state)
         is_shifting = bool(e.get("is_shifting", e.get("isShifting", 0)))
         gear = float(e.get("gear", 0.0))
@@ -416,10 +415,10 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         except Exception:
             fwd, left = None, None
             road = np.zeros((BEV_N, BEV_N), float)
-        road = to_cpu(road)
+        road = road
         # the BEV pose of this step, recorded with the episode so the offline
         # video can place the route geometry in the BEV (see _save_offline)
-        pose_hist.append((to_cpu(state["pos"]), to_cpu(fwd), to_cpu(left))
+        pose_hist.append((state["pos"], fwd, left)
                          if fwd is not None else None)
         # on-road determination (mirrors the live env's no-route path): the
         # strict navigraph check; off-road scales the reward down
@@ -470,7 +469,7 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         )
         # the corrected LiDAR BEV, exactly as the live env builds it
         # (core.rig.get_obs): the road-corrected grid, nothing painted behind it
-        bev.append(to_cpu(correct_lidar_bev(lidar, road)))
+        bev.append(correct_lidar_bev(lidar, road))
         action_hist.append(action)
         reward_hist.append(reward)
         info_hist.append({"reward_components": comps, "applied_action": action})

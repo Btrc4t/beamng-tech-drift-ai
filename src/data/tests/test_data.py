@@ -1379,7 +1379,6 @@ def test_regen_offline_roundtrip():
     original episode, the LiDAR BEV is corrected in place (the "bev" channel
     is the original LiDAR corrected against the road network), and the
     curated episode's offset into the .rpl is found."""
-    from beamng_tech_env.core.array import to_cpu
     from beamng_tech_env.core.constants import (
         AIRSPEED_MAX_KPH,
         BEV_ROAD_LEVEL,
@@ -1427,7 +1426,7 @@ def test_regen_offline_roundtrip():
     roads = []
     for state in states:
         fwd, left = car_grid_axes(state, 2.0)
-        roads.append(to_cpu(navigraph.to_bev(state["pos"], fwd=fwd, left=left)))
+        roads.append(navigraph.to_bev(state["pos"], fwd=fwd, left=left))
     road = np.stack(roads).reshape(T, 64, 64)
 
     # the FFB is reused from the original, untouched; the LiDAR BEV is the

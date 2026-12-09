@@ -79,19 +79,10 @@ installs the local packages editable.
    The code that launches the game also reads `env-drift-tools` directly, so
    the BeamNG.tech install folder is found even when the file is not sourced.
 
-## GPU processing (cupy)
+## Observation processing
 
-The env's observation space pre-processing runs on the GPU via cupy when it is installed.  
-The `env-drift-tools` file sets `USE_CUPY=false` to force the CPU backend
-(cupy is not even imported, and the GPU transfers become no-ops), equivalent to:
-
-```bash
-USE_CUPY=0 uv run src/train/train.py online
-```
-
-`USE_CUPY` is disabled in the `env-drift-tools` file on the assumption that you don't have multiple nvidia GPUs (having just one burdens the same GPU the BeamNG.tech renderer uses), so if you do have multiple GPUs, opt-in by changing it.
-
-`CUPY_DEVICE` selects the CUDA device by numeric id (default: the last one; id's are the ones shown by `nvidia-smi`)
+The env processes observations (LiDAR point clouds, BEV rasterisation, road
+masks) with CPU numpy.
 
 ## Commands
 
