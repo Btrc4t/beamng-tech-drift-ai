@@ -34,6 +34,7 @@ import numpy as np
 from beamng_tech_env.core.constants import (
     DEFAULT_STEERING_WHEEL_LOCK,
     STEERING_AXES,
+    pedals_from_action,
     steering_position_from_action,
 )
 from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
@@ -156,6 +157,18 @@ class RewardComponentsCallback(BaseCallback):
                                    float(np.mean([d <= -0.9 * lock for d in decoded])), step)
         self._tb_writer.add_scalar("action/steering_full_right",
                                    float(np.mean([d >= 0.9 * lock for d in decoded])), step)
+        # the pedals the exclusive-pedal rule leaves standing: the gear channel
+        # is the throttle, so a parking brake above it means no drive at all, and
+        # the fraction of steps where that happens is the handbrake-stuck signal
+        pedals = [pedals_from_action(action) for action in np.asarray(actions, float)]
+        self._tb_writer.add_scalar("action/throttle", float(np.mean([p[0] for p in pedals])), step)
+        self._tb_writer.add_scalar("action/brake", float(np.mean([p[1] for p in pedals])), step)
+        self._tb_writer.add_scalar("action/parking_brake",
+                                   float(np.mean([p[2] for p in pedals])), step)
+        self._tb_writer.add_scalar("action/no_drive",
+                                   float(np.mean([p[0] == 0.0 for p in pedals])), step)
+        self._tb_writer.add_scalar("action/parking_brake_wins",
+                                   float(np.mean([p[0] == 0.0 and p[2] > 0.0 for p in pedals])), step)
         obs = self.locals.get("new_obs")
         if isinstance(obs, dict) and "steering" in obs:
             self._tb_writer.add_scalar("obs/steering",
