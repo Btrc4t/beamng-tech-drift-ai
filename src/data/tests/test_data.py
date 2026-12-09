@@ -1381,6 +1381,8 @@ def test_regen_offline_roundtrip():
     curated episode's offset into the .rpl is found."""
     from beamng_tech_env.core.constants import (
         AIRSPEED_MAX_KPH,
+        BEV_CURB_LEVEL,
+        BEV_N,
         BEV_ROAD_LEVEL,
         TICK_DT,
         gear_to_action,
@@ -1395,10 +1397,11 @@ def test_regen_offline_roundtrip():
     offset = 9.0
     t20 = offset + np.arange(T) * 0.05
     v = _synthetic_speed(t20)                 # m/s at each step
-    # the original LiDAR: below the road level everywhere (the correction
-    # must fill the road surface to the road level and leave the off-road
+    # the original LiDAR: street-level returns everywhere (the correction must
+    # flatten the road surface to the street level and leave the off-road
     # returns untouched - not replace them with the road network)
-    bev = np.full((T, 1, 64, 64), 100, np.uint8)
+    street = BEV_CURB_LEVEL - 1
+    bev = np.full((T, 1, BEV_N, BEV_N), street, np.uint8)
     ffb = np.zeros((T, 1), np.float32)
     ep = {
         "obs": {
@@ -1427,17 +1430,17 @@ def test_regen_offline_roundtrip():
     for state in states:
         fwd, left = car_grid_axes(state, 2.0)
         roads.append(navigraph.to_bev(state["pos"], fwd=fwd, left=left))
-    road = np.stack(roads).reshape(T, 64, 64)
+    road = np.stack(roads).reshape(T, BEV_N, BEV_N)
 
     # the FFB is reused from the original, untouched; the LiDAR BEV is the
-    # original, corrected against the road network (road surface = road
+    # original, corrected against the road network (road surface = street
     # level, the off-road returns as the LiDAR saw them)
     assert np.array_equal(out["obs"]["ffb"], ffb)
     bev = out["obs"]["bev"]
     assert bev.dtype == np.uint8
     np.testing.assert_array_equal(
-        bev.reshape(T, 64, 64),
-        np.where(road > 0.5, BEV_ROAD_LEVEL, 100).astype(np.uint8))
+        bev.reshape(T, BEV_N, BEV_N),
+        np.where(road > 0.5, BEV_ROAD_LEVEL, street).astype(np.uint8))
     # the road_bev channel is no longer saved
     assert "road_bev" not in out["obs"]
     # the route channels are neutral: this episode carries no recorded route

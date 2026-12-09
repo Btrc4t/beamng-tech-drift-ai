@@ -320,8 +320,8 @@ def frame_stack(venv, frames: int):
     """Stack the last ``frames`` frames of every observation channel (SB3's
     ``VecFrameStack``, at the vector-env layer).
 
-    An image channel (the BEV) grows along its channel axis - (1, 64, 64)
-    becomes (frames, 64, 64), oldest frame first - so SB3 keeps recognising it
+    An image channel (the BEV) grows along its channel axis - (1, n, n)
+    becomes (frames, n, n), oldest frame first - so SB3 keeps recognising it
     as an image and runs the CNN on it; every other channel grows along its
     last axis, so a (3,) vector becomes (3 * frames,). A fresh stack (the start
     of an episode) is zero-padded. ``frames == 1`` returns the vec env
