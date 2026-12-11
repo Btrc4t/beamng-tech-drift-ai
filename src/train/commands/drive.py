@@ -6,7 +6,9 @@ observation: RouteObsWrapper (the route channels next/attack/turns) when the
 model consumes them (the default training observation), BeamsWrapper when it
 consumes the 20 derived beams instead of the BEV image, and the same frame
 stacking it was trained with (read off the model's observation space, so a
-model trained without stacking drives on single frames).
+model trained without stacking drives on single frames). ``--road-beams``
+keeps the same 20 beams but measures them from the edge of the road surface
+instead of the LiDAR returns.
 With ``--episodes N`` it drives N scenarios back to back, each a fresh reset at
 a different (reproducible) waypoint.
 """
@@ -16,7 +18,12 @@ from pathlib import Path
 import beamng_tech_env  # noqa: F401
 import gymnasium as gym
 import numpy as np
-from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
+from beamng_tech_env.wrappers import (
+    BEAM_SOURCE_LIDAR,
+    BEAM_SOURCE_ROAD,
+    BeamsWrapper,
+    RouteObsWrapper,
+)
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from train.common import detect_algo, frame_stack, infer_frames, model_obs_space
@@ -47,7 +54,8 @@ def cmd_drive(args) -> None:
     if use_route_obs:
         env = RouteObsWrapper(env)
     if use_beams:
-        env = BeamsWrapper(env)
+        env = BeamsWrapper(env, source=(BEAM_SOURCE_ROAD if args.road_beams
+                                       else BEAM_SOURCE_LIDAR))
     if args.debug_window:
         # the display thread gets every frame the agent sees; the agent loop
         # only pays for a non-blocking queue put (see debug.py); it wraps the

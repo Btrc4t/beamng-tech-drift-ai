@@ -571,13 +571,13 @@ def _save_offline(path, ep, space_obs, space_act, env_meta):
     np.savez_compressed(path, **payload)
 
 
-def _load_navigraph(path, level):
-    """The cached road network; fetched from the game (and cached) when the
-    file is missing - the only game use in offline mode."""
+def load_navigraph(path, level, label: str = "regenerate"):
+    """The cached road network at ``path``; fetched from the game (and cached)
+    when the file is missing - the only game use in offline mode."""
     path = Path(path)
     if path.is_file():
         return Navigraph.load(path)
-    print(f"[regenerate] no road cache at {path}; fetching from the game")
+    print(f"[{label}] no road cache at {path}; fetching from the game")
     from beamng_tech_env.core.game import GameDriver
 
     driver = GameDriver()
@@ -588,7 +588,8 @@ def _load_navigraph(path, level):
         nav = Navigraph.from_beamng(driver.beamng)
         path.parent.mkdir(parents=True, exist_ok=True)
         nav.save(path)
-        print(f"[regenerate] cached the road network ({nav.num_segments} segments) -> {path}")
+        print(f"[{label}] cached the road network "
+              f"({nav.num_segments} segments) -> {path}")
         return nav
     finally:
         driver.close()
@@ -606,7 +607,7 @@ def _run_offline(pairs, args) -> None:
     roads = (
         Path(args.roads) if args.roads else Path(args.data).parent / "roads" / f"{args.level}.npz"
     )
-    navigraph = _load_navigraph(roads, args.level)
+    navigraph = load_navigraph(roads, args.level)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)

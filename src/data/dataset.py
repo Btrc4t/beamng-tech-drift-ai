@@ -176,8 +176,15 @@ class TrajectoryDataset(torch.utils.data.Dataset):
         with np.load(path, allow_pickle=True) as data:
             obs = {k[len("obs_"):]: data[k] for k in data.files if k.startswith("obs_")}
             info = [dict(x) for x in data["info"]] if "info" in data.files else [{} for _ in data["reward"]]
+            # the poses and route geometry the collector recorded (the BEV frame
+            # axes and the driven route), kept so offline work can re-derive
+            # geometry from the episode instead of the recorded pixels
+            geo = {k: data[k] for k in ("bev_pos", "bev_fwd", "bev_left",
+                                        "route_centerline", "route_waypoints",
+                                        "route_gate_s") if k in data.files}
             return {
                 "obs": obs,
+                "geo": geo,
                 "action": data["action"],
                 "reward": data["reward"],
                 "terminated": data["terminated"],

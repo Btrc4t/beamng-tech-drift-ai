@@ -3,6 +3,8 @@
 The observation is the env's float channels plus the LiDAR BEV image and the
 route channels (next/attack/turns, via RouteObsWrapper - the default);
 ``--beams`` swaps the BEV image for 20 derived ultrasonic beams,
+``--road-beams`` measures those beams from the edge of the road surface the car
+is on instead of the LiDAR returns,
 ``--no-route-obs`` drops
 the route channels, and ``--frames N`` gives the policy
 the last N frames of every channel (SB3's VecFrameStack, at the vec-env layer).
@@ -37,7 +39,12 @@ from beamng_tech_env.core.constants import (
     pedals_from_action,
     steering_position_from_action,
 )
-from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
+from beamng_tech_env.wrappers import (
+    BEAM_SOURCE_LIDAR,
+    BEAM_SOURCE_ROAD,
+    BeamsWrapper,
+    RouteObsWrapper,
+)
 from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecEnvWrapper
@@ -565,7 +572,15 @@ def cmd_online(args) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     endpoints = _parse_endpoints(args.endpoints) if args.endpoints else None
-    use_beams = args.beams
+    use_beams = args.beams or args.road_beams
+    beam_source = (BEAM_SOURCE_ROAD if args.road_beams else BEAM_SOURCE_LIDAR)
+    if args.road_beams and endpoints:
+        # the road edges are read from the env's rig, which only exists on the
+        # machine hosting the game; a connected sub-env has none, so its beams
+        # quietly come from the LiDAR BEV instead
+        print("warning: --road-beams needs a local rig; with --endpoints the "
+              "games run on their own hosts, so the beams fall back to the "
+              "LiDAR BEV")
     use_route_obs = not args.no_route_obs
     frames = args.frames
     if args.init:
@@ -582,7 +597,7 @@ def cmd_online(args) -> None:
         if use_beams:
             # the beams observation swaps the BEV image for 20 ultrasonic beams;
             # a policy reads one or the other, never both
-            env = BeamsWrapper(env)
+            env = BeamsWrapper(env, source=beam_source)
         return env
 
     if endpoints is not None:

@@ -3,9 +3,12 @@
 The observation is the dataset's channels: the env's float channels plus the
 LiDAR BEV image and the route channels (next/attack/turns) when the dataset
 carries them; ``--beams`` swaps the BEV image for 20 derived ultrasonic beams
-instead. ``--frames N`` feeds the policy the last N frames of every channel
-(the recorded episodes stay single-frame; the window is built per step, exactly
-as SB3's VecFrameStack does it online).
+instead, and ``--road-beams`` measures those beams from the edge of the road
+surface the recorded pose sits on (the cached navigraph, see ``--roads``) - the
+frames recorded off the episode's route keep their LiDAR beams, exactly like the
+live ``--road-beams`` wrapper. ``--frames N`` feeds the policy the last N frames
+of every channel (the recorded episodes stay single-frame; the window is built
+per step, exactly as SB3's VecFrameStack does it online).
 
 ``train.py offline --algo {ppo,td3}`` - behavior cloning (SB3): PPO imitates
 the recorded actions by maximising their log-likelihood; TD3 is deterministic,
@@ -22,9 +25,12 @@ from pathlib import Path
 import gymnasium as gym
 import numpy as np
 import torch as th
+from beamng_tech_env.core.constants import DEFAULT_LEVEL, LIDAR_MAX_DIST, N_BEAMS
+from beamng_tech_env.core.roads import Route
 from beamng_tech_env.wrappers import beams_space, obs_to_beams
 
 from data.dataset import load_dataset, resolve_dataset, split_subdirs
+from data.regenerate import load_navigraph
 from train.common import (
     ALGOS,
     DEFAULT_STEPS,
@@ -56,12 +62,52 @@ def make_dummy_env(obs_space: gym.spaces.Space, act_space: gym.spaces.Space) -> 
     return _Dummy()
 
 
-def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1):
+def episode_beams(ep, navigraph):
+    """The 20 road-edge beams for every frame of one recorded episode, or None
+    when the episode carries no recorded pose/route geometry to derive them from
+    (older datasets), in which case the caller falls back to the LiDAR beams.
+
+    The episode's own route is rebuilt from the geometry the collector saved
+    with it (see data.collector._route_payload), so a frame counts as being on
+    the road only while its pose is still on that route - the same test the env
+    truncates on - and every frame recorded after the car left it keeps the
+    beams derived from its recorded LiDAR BEV.
+    """
+    geo = ep.get("geo") or {}
+    pos, fwd, left = geo.get("bev_pos"), geo.get("bev_fwd"), geo.get("bev_left")
+    centerline = geo.get("route_centerline")
+    if pos is None or fwd is None or left is None or centerline is None:
+        return None
+    route = Route.from_geometry(navigraph, centerline,
+                                geo.get("route_waypoints"),
+                                geo.get("route_gate_s"))
+    lidar = obs_to_beams(ep["obs"])
+    beams = np.empty((len(pos), N_BEAMS), np.float32)
+    # the search is anchored on the previous step's progress, so a route that
+    # passes close to a part of itself further along does not put the car on it
+    near_s = 0.0
+    for i in range(len(pos)):
+        s = route.progress_on_route(pos[i], near_s=near_s)
+        if not np.isfinite(s):
+            beams[i] = lidar[i]
+            continue
+        near_s = float(s)
+        beams[i] = navigraph.beam_edge_distances(
+            pos[i], fwd=fwd[i], left=left[i]) / LIDAR_MAX_DIST
+    return beams
+
+
+def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
+                        navigraph=None):
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
     mode: "beams" (20 floats, the default) or the raw "bev" image, with every
     step observed as the last ``frames`` frames of each channel (1 = no
     stacking). ``done`` is the terminated flag and each info carries
     TimeLimit.truncated so SB3 bootstraps across truncations.
+
+    When ``navigraph`` is given the beams come from the edge of the road surface
+    (see :func:`episode_beams`) instead of the LiDAR BEV; episodes whose
+    recording has no pose/route geometry still use the LiDAR beams.
 
     The buffer is the whole dataset and stays on the CPU: the training loop
     moves each sampled batch to the training device, so a run on the GPU never
@@ -75,9 +121,17 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1):
     space = stacked_space(base, frames)
     act_space = dataset.action_space
     buffer = DictReplayBuffer(len(dataset), space, act_space, device="cpu")
+    no_geometry = 0
     for ep in dataset.episodes:
         t = len(ep["reward"])
-        beams = obs_to_beams(ep["obs"]) if use_beams else None
+        beams = None
+        if use_beams:
+            if navigraph is not None:
+                beams = episode_beams(ep, navigraph)
+                if beams is None:
+                    no_geometry += 1
+            if beams is None:
+                beams = obs_to_beams(ep["obs"])
         bev_keys = ["bev"] if "bev" in ep["obs"] else []
         steps = []
         for s in range(t):
@@ -102,6 +156,9 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1):
                 infos=[{"TimeLimit.truncated": bool(ep["truncated"][s])}],
             )
     buffer.full = True
+    if no_geometry:
+        print(f"[bc] {no_geometry} of {len(dataset.episodes)} episodes carry no "
+              "recorded pose/route geometry: their beams came from the LiDAR BEV")
     return buffer
 
 
@@ -258,7 +315,8 @@ def _save(model, out) -> Path:
     return out
 
 
-def _validation_buffer(args, data_dir, use_beams: bool, frames: int):
+def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
+                       navigraph=None):
     """A replay buffer of the held-out split, or None when there is none.
 
     A dataset with no ``train/`` + ``validation/`` subdirectories has nothing
@@ -278,19 +336,30 @@ def _validation_buffer(args, data_dir, use_beams: bool, frames: int):
               "against")
         return None
     val_dataset = load_dataset(data_dir, split=split)
-    return build_replay_buffer(val_dataset, use_beams=use_beams, frames=frames)
+    return build_replay_buffer(val_dataset, use_beams=use_beams, frames=frames,
+                              navigraph=navigraph)
 
 
 def cmd_offline(args) -> None:
     args.steps = args.steps or DEFAULT_STEPS[args.algo]
-    use_beams = args.beams
+    use_beams = args.beams or args.road_beams
     frames = args.frames
     dataset, data_dir = load_training_dataset(args)
+    # --road-beams reads the road network the episode was driven on, fetched
+    # from the game and cached the first time it is asked for
+    navigraph = None
+    if args.road_beams:
+        roads = Path(args.roads) if args.roads else (
+            Path("data/roads") / f"{DEFAULT_LEVEL}.npz")
+        navigraph = load_navigraph(roads, DEFAULT_LEVEL, label="bc")
+        print(f"[bc] road beams from {roads} "
+              f"({navigraph.num_segments} segments)")
     # SB3 behavior cloning: the observation is the dataset's channels (the BEV
-    # image by default, the 20 beams with --beams), each step seen as the last
-    # ``frames`` frames of every channel
-    buffer = build_replay_buffer(dataset, use_beams=use_beams, frames=frames)
+    # image by default, the 20 beams with --beams/--road-beams), each step seen
+    # as the last ``frames`` frames of every channel
+    buffer = build_replay_buffer(dataset, use_beams=use_beams, frames=frames,
+                                 navigraph=navigraph)
     obs_space = stacked_space(beams_space(dataset.observation_space, use_beams),
                              frames)
-    val_buffer = _validation_buffer(args, data_dir, use_beams, frames)
+    val_buffer = _validation_buffer(args, data_dir, use_beams, frames, navigraph)
     train_bc(args, buffer, obs_space, dataset.action_space, val_buffer)
