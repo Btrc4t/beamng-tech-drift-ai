@@ -110,10 +110,11 @@ class TrajectoryDataset(torch.utils.data.Dataset):
     ``data_dir`` is a dataset directory (flat, or split into train/ and
     validation/ subdirectories) or a list of them. ``split`` selects one
     split (e.g. ``"train"``); flat datasets have no splits and pass through
-    in full.
+    in full. ``limit`` keeps only the first that many episode files, enough
+    for a quick look at a dataset without loading all of it.
     """
 
-    def __init__(self, data_dir, split=None):
+    def __init__(self, data_dir, split=None, limit=None):
         # A single directory, or several (e.g. a dataset plus its synthetic/
         # launch folder); episodes are loaded from all of them and the
         # embedded spaces are read from the first file found.
@@ -124,6 +125,8 @@ class TrajectoryDataset(torch.utils.data.Dataset):
         self.data_dir = self.data_dirs[0]
         self.split = split
         paths = [p for d in self.data_dirs for p in _split_paths(d, split)]
+        if limit is not None:
+            paths = paths[:limit]
         if not paths:
             raise FileNotFoundError(
                 f"no episode_*.npz in {self.data_dirs}"
@@ -257,9 +260,9 @@ def resolve_dataset(data_arg, create=False) -> Path:
         f"pass one explicitly (e.g. --data {data / datasets[0].name})")
 
 
-def load_dataset(data_dir, split=None) -> TrajectoryDataset:
+def load_dataset(data_dir, split=None, limit=None) -> TrajectoryDataset:
     """Convenience constructor for :class:`TrajectoryDataset`."""
-    return TrajectoryDataset(data_dir, split=split)
+    return TrajectoryDataset(data_dir, split=split, limit=limit)
 
 
 def to_replay_buffer(dataset: TrajectoryDataset,
