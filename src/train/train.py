@@ -81,9 +81,9 @@ can resume from it for RL fine-tuning.
 for each episode. The env is wrapped to match the model's observation (the
 route channels and/or the 20 beams instead of the BEV, and the frame stacking
 the model was trained with). ``--episodes N``
-drives N scenarios back to back, each a fresh reset at a different
-(reproducible) waypoint; with a fixed ``--seed`` every model starts from the
-same spot.
+drives N scenarios back to back, each a fresh reset on a different
+(reproducible) pin of the road network; with a fixed ``--seed`` every model
+starts from the same spot.
 
     python train.py drive --model models/bc/td3/<...>.zip --episodes 5 --seed 44
 
@@ -195,8 +195,9 @@ def main() -> None:
                    help="when an episode is cut because the car has been idling "
                         "(mean reward under REWARD_MIN_PER_STEP for "
                         "REWARD_WINDOW_SECONDS), the chance it also gives up its "
-                        "respawn pose and starts at a fresh waypoint (default "
-                        "0.05; 0 keeps the pose it stopped at)")
+                        "respawn pose and starts the next episode on a fresh "
+                        "pin of the road network (default 0.05; 0 keeps the "
+                        "pose it stopped at)")
     p.add_argument("--no-route-obs", action="store_true",
                    help="don't add the route channels (attack/turn/speed) to "
                         "the observation (they are on by default)")
@@ -356,13 +357,13 @@ def main() -> None:
                         "stops growing (default 50; 0 removes the cap)")
     p.add_argument("--idle-spawn-chance", type=float, default=None,
                    help="chance that an episode cut by the reward floor starts "
-                        "the next one at a fresh waypoint instead of respawning "
-                        "where it stalled (default 0.05)")
+                        "the next one on a fresh pin of the road network instead "
+                        "of respawning where it stalled (default 0.05)")
     p.add_argument("--fixed-route", action="store_true",
-                   help="route every episode to the farthest waypoint instead "
-                        "of drawing a random goal, so consecutive episodes "
-                        "repeat the same route (default: a different route "
-                        "each episode)")
+                   help="route every episode to the farthest pin of the road "
+                        "network instead of drawing a random goal, so "
+                        "consecutive episodes repeat the same route (default: a "
+                        "different route each episode)")
     p.add_argument("--steps", type=int, default=100_000,
                    help="env steps to drive while distilling")
     p.add_argument("--student-mix", type=float, default=1.0,

@@ -7,8 +7,8 @@ model consumes them (the default training observation), BeamsWrapper when it
 consumes the 20 derived beams instead of the BEV image, and the same frame
 stacking it was trained with (read off the model's observation space, so a
 model trained without stacking drives on single frames).
-With ``--episodes N`` it drives N scenarios back to back, each a fresh reset at
-a different (reproducible) waypoint.
+With ``--episodes N`` it drives N scenarios back to back, each a fresh reset on
+a different (reproducible) pin of the road network.
 """
 from pathlib import Path
 
@@ -59,8 +59,9 @@ def cmd_drive(args) -> None:
     venv = frame_stack(DummyVecEnv([lambda: env]), frames)
     model = algo.load(model_path, env=venv, verbose=0, device=args.device)
 
-    # eval=True spawns at a random waypoint (no checkpoint resume), so with a
-    # fixed --seed every model starts from the same spot; each scenario uses a
+    # eval=True spawns on a random pin of the road network (no checkpoint
+    # resume), so with a fixed --seed every model starts from the same spot;
+    # each scenario uses a
     # derived seed (base + index) so the episodes differ but stay reproducible
     rewards = []
     try:

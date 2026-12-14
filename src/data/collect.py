@@ -7,8 +7,8 @@ choice:
 - no ``--model``            -> random actions (explore / seed the dataset)
 - ``--model path.zip --algo ppo`` -> roll out a trained Stable-Baselines3 model
 - ``--human``               -> a person drives (wheel/pedals/keyboard); the env
-  sends no control, reads the applied action back from the game, and spawns at
-  a random waypoint each episode
+  sends no control, reads the applied action back from the game, and spawns on
+  a random pin of the road network each episode
 - ``--ai``                  -> synthetic mode: the game's built-in AI drives
   the spawned vehicle (its ``ai_mode`` is set on reset); same read-back and
   random-spawn mechanics as ``--human``, but no wheel or keyboard needed.
@@ -176,8 +176,8 @@ def main(argv=None) -> None:
     parser.add_argument("--human", action="store_true",
                         help="a person drives (wheel/pedals/keyboard): the env "
                              "sends no control and reads the applied action back "
-                             "from the game, spawning at a random waypoint each "
-                             "episode")
+                             "from the game, spawning on a random pin of the "
+                             "road network each episode")
     parser.add_argument("--ai", action="store_true",
                         help="synthetic mode: the game's built-in AI drives the "
                              "spawned vehicle (its ai_mode is set on reset); "

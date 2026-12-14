@@ -373,9 +373,9 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     The frame count is the teacher's (read off its saved space), so both models
     are driven over the same states with the same history; an AI teacher has no
     saved space, so ``frames`` is used (1 by default). Each episode is
-    routed to a random waypoint (route_random) so the student is labelled on
-    many different routes instead of the one the farthest goal always gives;
-    --fixed-route keeps the old farthest-goal planning. ``ai_mode`` hands the car
+    routed between pins dropped on the road network (route_random) so the
+    student is labelled on many different routes instead of the one the farthest
+    pin always gives; --fixed-route plans every episode to that farthest pin. ``ai_mode`` hands the car
     to the game's built-in AI, which is what makes it the teacher.
     """
     import beamng_tech_env  # noqa: F401  (registers the env id)

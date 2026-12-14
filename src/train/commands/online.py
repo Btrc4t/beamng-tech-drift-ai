@@ -621,9 +621,9 @@ def cmd_online(args) -> None:
 
     if endpoints is not None:
         # eval reuses the training sub-envs (round-robin over the hosts), so no
-        # dedicated eval host is needed; the special eval reset (a fresh random
-        # waypoint) is passed explicitly because the stack-based detection
-        # cannot reach across the network (see EvalRoutingWrapper)
+        # dedicated eval host is needed; the special eval reset (a fresh pin on
+        # the road network) is passed explicitly because the stack-based
+        # detection cannot reach across the network (see EvalRoutingWrapper)
         eval_env = RoundRobinEvalEnv(venv)
         if frames > 1:
             # the eval policy consumes the same stacked observation as training
