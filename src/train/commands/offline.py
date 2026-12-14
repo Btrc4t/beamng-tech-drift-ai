@@ -3,6 +3,7 @@
 The observation is the dataset's channels: the env's float channels plus the
 LiDAR BEV image and the route channels (attack/turn/speed) when the dataset
 carries them; ``--beams`` swaps the BEV image for 20 derived ultrasonic beams
+instead, each one the distance to the first raised LiDAR return along its
 
 ``train.py offline --algo {ppo,td3}`` - behavior cloning (SB3): PPO imitates
 the recorded actions by maximising their log-likelihood; TD3 is deterministic,
