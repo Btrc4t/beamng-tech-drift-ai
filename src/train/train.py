@@ -60,14 +60,17 @@ teacher labels every observation with the action it would take and a student
 (smaller, and possibly the other algorithm: TD3 into PPO or PPO into TD3) is
 cloned onto those labels. The student drives by default, so it is taught the
 states it actually reaches (``--student-mix 0`` makes the teacher drive
-instead). ``--dest-obs beams|bev`` sets what the student observes (default: the
-teacher's own layout) and the teacher's channels are re-derived from it, so a
-beams-only policy can distil into a convolutional student and vice versa. The
-student lands in ``models/<STUDENT>/`` so ``online`` can resume from it for RL
-fine-tuning.
+instead). ``--teacher ai`` uses the game's own built-in driver as the teacher:
+no model file, the car is handed to BeamNG's AI and the pedal inputs it applies
+are read back every step as the labels. ``--dest-obs beams|bev`` sets what the
+student observes (default: the teacher's own layout) and the teacher's channels
+are re-derived from it, so a beams-only policy can distil into a convolutional
+student and vice versa. The student lands in ``models/<STUDENT>/`` so ``online``
+can resume from it for RL fine-tuning.
 
     python train.py distill --teacher models/bc/td3/human_steps140000.zip \
         --algo ppo --arch 32 32 --steps 100000
+    python train.py distill --teacher ai --algo ppo --arch 64 64 --steps 20000
     python train.py distill --teacher models/TD3/.../best_model.zip \
         --algo ppo --dest-obs bev --arch 128 64
 
@@ -100,7 +103,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from train.commands.bootstrap import cmd_bootstrap
-from train.commands.distill import cmd_distill
+from train.commands.distill import AI_MODES, cmd_distill
 from train.commands.drive import cmd_drive
 from train.commands.offline import cmd_offline
 from train.commands.online import cmd_online
@@ -307,13 +310,33 @@ def main() -> None:
     p = sub.add_parser("distill",
                        help="distil a saved model into a smaller one, live")
     p.add_argument("--teacher", required=True,
-                   help="the model to imitate (SB3 .zip, PPO or TD3)")
+                   help="the model to imitate (SB3 .zip, PPO or TD3), or "
+                        "'ai' for the game's own built-in driver")
+    p.add_argument("--ai-mode", default="route", choices=list(AI_MODES),
+                   help="with --teacher ai: which built-in AI mode drives the "
+                        "car (default route: the env's planned route; "
+                        "random/span/traffic wander the road network)")
+    p.add_argument("--ai-speed", type=float, default=None, metavar="MS",
+                   help="with --teacher ai: the built-in AI's speed limit in "
+                        "m/s (default: no limit)")
+    p.add_argument("--ai-aggression", type=float, default=0.3,
+                   help="with --teacher ai: the built-in AI's aggression, 0.3 "
+                        "(normal driving) to 1 (limit of traction; default 0.3)")
+    p.add_argument("--no-route-obs", action="store_true",
+                   help="with --teacher ai: leave the route channels out of the "
+                        "student's observation (they are included by default)")
+    p.add_argument("--frames", type=int, default=1,
+                   help="frames of history the student sees per step, sampled "
+                        "at the growth-rate offsets (a saved teacher's own "
+                        "frame count is used automatically; this only applies "
+                        "to --teacher ai). 1 = no stacking")
     p.add_argument("--algo", choices=["ppo", "td3"], default="td3",
                    help="student algorithm; the teacher's own is fine, and the "
                         "other one works too (default: td3)")
     p.add_argument("--arch", type=int, nargs="+", default=None,
                    help="student MLP widths, e.g. --arch 32 32 (default: the "
-                        "widths the teacher actually has)")
+                        "widths the teacher actually has, or 64 64 with "
+                        "--teacher ai)")
     p.add_argument("--dest-obs", choices=["beams", "bev"], default=None,
                    help="the observation the student is trained on: the 20 "
                         "derived ultrasonic beams or the LiDAR BEV image (SB3 "

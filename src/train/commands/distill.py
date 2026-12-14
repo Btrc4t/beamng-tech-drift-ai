@@ -7,6 +7,15 @@ copies it. That is behavior cloning, the same objective ``offline`` uses on
 recorded human data - a stochastic student (PPO) maximises the log-likelihood
 of the teacher's action, a deterministic one (TD3) regresses onto it (MSE).
 
+``--teacher ai`` skips the model file and uses the game's own built-in driver
+as the teacher: the env is created in AI mode, the car is handed to BeamNG's
+AI, and the label for every step is the pedal input that driver was applying,
+read back off the electrics sensor (``info["applied_action"]``, the same
+channel the data collector records for a human or AI episode). The built-in AI
+steers whatever the loop sends, so the student can never visit its own states
+with this teacher - the labels are plain imitation of the game's driving. See
+``--ai-mode`` for which AI mode drives.
+
 The two models do not have to be the same algorithm or the same size. The
 labels are plain actions in the shared action space, so a TD3 teacher distils
 into a PPO student and the other way round; nothing is weight-transfer, only
@@ -19,7 +28,8 @@ student reaches (DAgger). That is the point of doing it online: plain cloning
 only ever covers the states the teacher visited, so a distilled policy has no
 answer for the mistakes the student makes on its own and drifts as soon as it
 drives by itself. ``--student-mix 0`` lets the teacher drive instead, which is
-just imitation of the teacher's trajectories.
+just imitation of the teacher's trajectories. With ``--teacher ai`` the game's
+AI is always at the wheel, so the student never drives and the mix is ignored.
 
 Each model observes through one of the env's two layouts: the LiDAR BEV image
 plus the route channels (the one SB3 runs a CNN over), or the 20 derived
@@ -55,6 +65,53 @@ from train.common import (
     model_obs_space,
     online_flags,
 )
+
+# the literal accepted for --teacher to mean "the game's own AI" instead of a
+# model path
+AI_TEACHER = "ai"
+AI_MODES = ("route", "random", "span", "traffic")
+# the student's net when the teacher has no architecture to copy (the built-in
+# AI has none): SB3's own default widths
+DEFAULT_DISTILL_ARCH = [64, 64]
+
+
+class NativeAiTeacher:
+    """The game's built-in AI as a teacher: no model file, no weights.
+
+    The env is created in AI mode, so the built-in driver controls the car and
+    the env sends no control of its own; it reads the driver's pedals back off
+    the electrics sensor every step and puts them in ``info["applied_action"]``
+    (the read-back the data collector records for human and AI episodes).
+    ``label_after_step`` takes that action as the label for the transition just
+    driven, which is the one the student is trained on.
+    """
+
+    def __init__(self, mode: str = "route", action_dim: int = 0):
+        self.mode = mode
+        self.action_dim = int(action_dim)
+        self.labels = 0
+        self._idle = np.zeros(self.action_dim, dtype=np.float32)
+        self._latest = None
+
+    def label_after_step(self, infos):
+        """The action the built-in AI commanded on the tick just taken, or None
+        when the env reported none (a step before the AI has started driving)."""
+        for info in infos:
+            action = info.get("applied_action")
+            if action is not None:
+                self._latest = np.asarray(action, dtype=np.float32)
+                self.labels += 1
+                return self._latest
+        return None
+
+    def predict(self, observation, state=None, episode_start=None,
+                deterministic=False):
+        """The AI's most recent action.
+
+        Only used to drive the game when the student is not driving, and in AI
+        mode the env ignores whatever it is sent, so this is the idle action
+        until the first label arrives."""
+        return self._latest if self._latest is not None else self._idle, None
 
 
 def _mlp_widths(model) -> list[int]:
@@ -145,6 +202,10 @@ def run_distillation(teacher, student, env, *, steps: int, train_freq: int,
     """
     policy = student.policy
     stochastic = hasattr(policy, "get_distribution")
+    # a teacher that drives the game itself (the built-in AI) labels the step it
+    # just took rather than predicting one from the observation, so the label is
+    # read out of the env's infos after every step
+    label_after_step = getattr(teacher, "label_after_step", None)
     # a deterministic student (TD3) has a tanh actor that can be driven into the
     # saturated corner where its gradient is exactly zero; decay pulls it back
     optimizer = th.optim.Adam(policy.parameters(), lr=lr,
@@ -172,6 +233,10 @@ def run_distillation(teacher, student, env, *, steps: int, train_freq: int,
             drive = label
 
         next_obs, reward, dones, infos = env.step(drive)
+        if label_after_step is not None:
+            step_label = label_after_step(infos)
+            if step_label is not None:
+                label = _clip(step_label, env.action_space)
         episode_reward += float(np.sum(reward))
         buffer.add(
             obs=obs,
@@ -286,24 +351,32 @@ def _dest_layout(teacher_space, dest_obs: str | None) -> str:
 
     Unspecified means the teacher's own layout, so a plain distillation copies a
     model into a smaller one of the same shape; naming it explicitly is how a
-    beams-only teacher trains a convolutional student, or the other way round.
+    beams-only teacher trains a convolutional student, or the other way round. A
+    teacher with no saved space at all (the game's built-in AI) has no layout of
+    its own, so the BEV image is used unless it is named.
     """
     if dest_obs is None:
+        if teacher_space is None:
+            return "bev"
         return "beams" if "beams" in teacher_space.spaces else "bev"
     return dest_obs
 
 
 def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                distance_cap_kmh: float | None = None, route_random: bool = True,
-               idle_spawn_chance: float | None = None):
+               idle_spawn_chance: float | None = None, ai_mode: str | None = None,
+               ai_speed: float | None = None, ai_aggression: float = 0.3,
+               route_obs: bool | None = None, frames: int | None = None):
     """The game env in the student's layout - the 20 beams, or the BEV image -
     as a vec env SB3 can consume.
 
     The frame count is the teacher's (read off its saved space), so both models
-    are driven over the same states with the same history. Each episode is
+    are driven over the same states with the same history; an AI teacher has no
+    saved space, so ``frames`` is used (1 by default). Each episode is
     routed to a random waypoint (route_random) so the student is labelled on
     many different routes instead of the one the farthest goal always gives;
-    --fixed-route keeps the old farthest-goal planning.
+    --fixed-route keeps the old farthest-goal planning. ``ai_mode`` hands the car
+    to the game's built-in AI, which is what makes it the teacher.
     """
     import beamng_tech_env  # noqa: F401  (registers the env id)
     import gymnasium as gym
@@ -316,15 +389,24 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human",
                    distance_cap_kmh=distance_cap_kmh,
                    route_random=route_random,
-                   idle_spawn_chance=idle_spawn_chance)
-    route_obs = "turns" in teacher_space.spaces
+                   idle_spawn_chance=idle_spawn_chance,
+                   **({"ai_mode": ai_mode, "ai_speed": ai_speed,
+                       "ai_aggression": ai_aggression} if ai_mode else {}))
+    if route_obs is None:
+        # a saved teacher that observes the route channels means the env has to
+        # produce them; an AI teacher has no space to read, so it drives with
+        # them
+        route_obs = "attack" in teacher_space.spaces if teacher_space else True
     if route_obs:
         env = RouteObsWrapper(env)
     if dest_obs == "beams":
         env = BeamsWrapper(env)
     # the teacher's own history depth: stacking multiplies one axis of every
     # channel by the frame count, so it is readable off its saved space
-    frames = infer_frames(teacher_space, env.observation_space)
+    if teacher_space is not None:
+        frames = infer_frames(teacher_space, env.observation_space)
+    else:
+        frames = max(int(frames or 1), 1)
     env = Monitor(env, filename=str(log_dir / "monitor.csv"))
     if debug_window:
         from beamng_tech_env.debug import DebugWindowWrapper
@@ -333,14 +415,21 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
 
 
 def cmd_distill(args) -> None:
-    teacher_path = Path(args.teacher)
-    if not teacher_path.is_file():
-        raise SystemExit(f"no teacher model at {teacher_path}")
-
-    teacher_model, _ = detect_algo(teacher_path)
-    teacher_space = model_obs_space(teacher_path)
-    if teacher_space is None:
-        raise SystemExit(f"cannot read the observation space of {teacher_path}")
+    uses_game_ai = args.teacher.strip().lower() == AI_TEACHER
+    if uses_game_ai:
+        # the built-in AI has no weights and no saved observation space: the
+        # student's layout and width have to come from the command line
+        teacher_path = None
+        teacher_model = None
+        teacher_space = None
+    else:
+        teacher_path = Path(args.teacher)
+        if not teacher_path.is_file():
+            raise SystemExit(f"no teacher model at {teacher_path}")
+        teacher_model, _ = detect_algo(teacher_path)
+        teacher_space = model_obs_space(teacher_path)
+        if teacher_space is None:
+            raise SystemExit(f"cannot read the observation space of {teacher_path}")
 
     run_id = datetime.now().strftime("%Y.%m.%d-%H.%M")
     models_dir = Path(f"models/{args.algo.upper()}/{run_id}")
@@ -349,20 +438,35 @@ def cmd_distill(args) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     dest_obs = _dest_layout(teacher_space, args.dest_obs)
-    env, frames, route_obs = _build_env(teacher_space, dest_obs, args.debug_window,
-                                       log_dir, args.distance_cap_kmh,
-                                       route_random=not args.fixed_route,
-                                       idle_spawn_chance=args.idle_spawn_chance)
+    env, frames, route_obs = _build_env(
+        teacher_space, dest_obs, args.debug_window, log_dir,
+        args.distance_cap_kmh, route_random=not args.fixed_route,
+        idle_spawn_chance=args.idle_spawn_chance,
+        ai_mode=args.ai_mode if uses_game_ai else None,
+        ai_speed=args.ai_speed,
+        ai_aggression=args.ai_aggression,
+        route_obs=False if (uses_game_ai and args.no_route_obs) else None,
+        frames=args.frames)
     env_space = env.observation_space
 
-    print(f"Teacher: {teacher_model.__name__} from {teacher_path}")
-    # SB3 refuses to bind a model to an env whose observation space differs from
-    # the one saved in its zip, so a teacher observing a different layout is
-    # loaded without an env and re-expressed by _teacher_view
-    teacher = teacher_model.load(teacher_path, verbose=0, device=args.device)
-    teacher = _teacher_view(teacher, env_space)
+    if uses_game_ai:
+        print(f"Teacher: the game's built-in AI (mode {args.ai_mode})")
+        if args.student_mix > 0:
+            # in AI mode the env sends no control at all, so the student's
+            # action never reaches the car and DAgger is not possible
+            print("note: the game's AI drives the car, so --student-mix has no "
+                  "effect: every label comes from a state the AI chose")
+        teacher = NativeAiTeacher(args.ai_mode, env.action_space.shape[0])
+    else:
+        print(f"Teacher: {teacher_model.__name__} from {teacher_path}")
+        # SB3 refuses to bind a model to an env whose observation space differs
+        # from the one saved in its zip, so a teacher observing a different
+        # layout is loaded without an env and re-expressed by _teacher_view
+        teacher = teacher_model.load(teacher_path, verbose=0, device=args.device)
+        teacher = _teacher_view(teacher, env_space)
     student_model, student_policy = ALGOS[args.algo]
-    arch = args.arch or _mlp_widths(teacher)
+    arch = args.arch or (_mlp_widths(teacher) if not uses_game_ai
+                         else DEFAULT_DISTILL_ARCH)
     print(f"Student: {student_model.__name__} net_arch={arch}")
 
     policy_kwargs = {"net_arch": arch}
@@ -385,14 +489,23 @@ def cmd_distill(args) -> None:
         student.action_noise = NormalActionNoise(mean=np.zeros(dim),
                                                 sigma=np.full(dim, args.student_std))
 
-    teacher_params, student_params = _param_count(teacher), _param_count(student)
-    print(f"Distilling {teacher_params} parameters into {student_params}")
+    if uses_game_ai:
+        print(f"Student has {_param_count(student)} parameters, taught by the "
+              "game's own driver")
+    else:
+        teacher_params, student_params = _param_count(teacher), _param_count(student)
+        print(f"Distilling {teacher_params} parameters into {student_params}")
     student_layout = "the beams" if dest_obs == "beams" else "the BEV image"
-    teacher_layout = "beams" if "beams" in teacher_space.spaces else "BEV image"
-    print(f"Student observes {student_layout} ({dest_obs}), the teacher {teacher_layout}")
-    if teacher_layout != dest_obs:
-        print("The teacher's channels are re-derived from the student's "
-              "observation, so its labels stay valid")
+    if uses_game_ai:
+        print(f"Student observes {student_layout} ({dest_obs}); the game's AI "
+              "has no observation of its own, it just drives")
+    else:
+        teacher_layout = "beams" if "beams" in teacher_space.spaces else "BEV image"
+        print(f"Student observes {student_layout} ({dest_obs}), the teacher "
+              f"{teacher_layout}")
+        if teacher_layout != dest_obs:
+            print("The teacher's channels are re-derived from the student's "
+                  "observation, so its labels stay valid")
 
     out = Path(args.out) if args.out else models_dir / "last_model.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -406,6 +519,9 @@ def cmd_distill(args) -> None:
             lr=args.lr, memory=args.memory, student_mix=args.student_mix,
             log_every=args.log_every, device=args.device, log_dir=log_dir,
             best_path=best_path, seed=args.seed, weight_decay=args.weight_decay)
+        if uses_game_ai:
+            print(f"{teacher.labels} of the {args.steps} steps carried an action "
+                "read back from the game's driver")
     except KeyboardInterrupt:
         print("[distill] interrupted")
         student.save(out)

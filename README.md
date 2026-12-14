@@ -162,6 +162,13 @@ uv run src/train/train.py distill \
 ```
 The student is saved under `models/<STUDENT>/` like an online run, so `online --algo <student>` resumes from it for RL fine-tuning. Each episode is routed to a random waypoint, so the student is labelled on many different routes; `--fixed-route` plans every one toward the farthest waypoint instead.
 
+`--teacher ai` needs no model file: the car is handed to BeamNG's own built-in driver and the pedal inputs that driver applies are read back off the electrics sensor every step, exactly as `data.collect --ai` records them. The labels are then the game's driving, which is a cheap way to get a first student without any human data. `--ai-mode route|random|span|traffic` chooses how the built-in AI drives (default: the route the env planned), `--ai-speed` and `--ai-aggression` tune it, and `--frames` sets the student's history depth, since an AI teacher has no saved observation space to read it from. The built-in AI stays at the wheel, so `--student-mix` does nothing with this teacher: every label comes from a state the AI chose.
+
+```bash
+uv run src/train/train.py distill \
+  --teacher ai --algo ppo --arch 64 64 --steps 20000
+```
+
 Teacher and student do not have to observe the same way: `--dest-obs beams|bev` sets what the student is trained on (default: the teacher's own layout), and the teacher's channels are re-derived from the student's observation - a beams-only teacher gets its beams from the same BEV frames the student is looking at. SB3 runs a CNN feature extractor over any image-shaped channel, so a beams-only policy can teach a convolutional student (the frame count comes from the teacher's saved space):
 
 ```bash

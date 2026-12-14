@@ -3,6 +3,7 @@
 These run against the tiny stand-in env, not the game, but the loop is the
 same one ``train.py distill`` runs in BeamNG.
 """
+import gymnasium as gym
 import numpy as np
 import pytest
 import torch as th
@@ -12,7 +13,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 from stable_baselines3.ppo import MultiInputPolicy as PpoPolicy
 from stable_baselines3.td3 import MultiInputPolicy as Td3Policy
 
-from train.commands.distill import _mlp_widths, run_distillation
+from train.commands.distill import NativeAiTeacher, _mlp_widths, run_distillation
 from train.common import detect_algo
 
 CPU = "cpu"
@@ -211,6 +212,69 @@ def test_dest_layout_defaults_to_the_teacher(tiny_env):
     assert _dest_layout(beams4, None) == "beams"
     assert _dest_layout(beams4, "bev") == "bev"
     assert _dest_layout(tiny_env.observation_space, None) == "bev"
+    # the game's own AI has no saved space, so without --dest-obs the student
+    # gets the full BEV image
+    assert _dest_layout(None, None) == "bev"
+    assert _dest_layout(None, "beams") == "beams"
+
+
+class AiDrivenEnv(gym.Wrapper):
+    """Stand-in for the env in AI mode: it takes the action it is sent but
+    reports a fixed driver action in its infos, the way the env reads the built-in
+    AI's pedals back off the electrics sensor."""
+
+    def __init__(self, env, action):
+        super().__init__(env)
+        self.action = np.asarray(action, dtype=np.float32)
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = super().step(action)
+        info = dict(info)
+        info["applied_action"] = self.action
+        return obs, reward, terminated, truncated, info
+
+
+def test_the_game_ai_labels_the_steps_it_drives(tiny_env):
+    """With no model file, the labels are the actions the built-in driver took."""
+    th.manual_seed(7)
+    np.random.seed(7)
+    dim = tiny_env.action_space.shape[0]
+    label = np.zeros(dim, dtype=np.float32)
+    label[0], label[2], label[4] = 0.9, 0.1, 1.0   # steer, brake, gear
+    env = DummyVecEnv([lambda: AiDrivenEnv(tiny_env, label)])
+    teacher = NativeAiTeacher("route", dim)
+    student = TD3(Td3Policy, env, policy_kwargs={"net_arch": [8]},
+                  verbose=0, device=CPU)
+
+    best, episodes = run_distillation(teacher, student, env, steps=600,
+                                      train_freq=1, batch_size=64, lr=3e-3,
+                                      memory=400, student_mix=0.0,
+                                      log_every=200, device=CPU, seed=7)
+    # the AI read back an action for the steps it drove, and the student copied
+    # it; the steps where the vec env reset the episode carry no read-back
+    assert teacher.labels > 0
+    assert best is not None
+    assert episodes
+    predicted = student.predict(env.reset(), deterministic=True)[0][0]
+    assert np.allclose(predicted, label, atol=0.15)
+
+
+def test_the_ai_teacher_has_nothing_to_label_before_the_first_step(tiny_env):
+    """Before the AI has driven, predict hands back an idle action and no label
+    is recorded, so the loop never invents one."""
+    dim = tiny_env.action_space.shape[0]
+    label = np.linspace(0.0, 1.0, dim, dtype=np.float32)
+    teacher = NativeAiTeacher("route", dim)
+    assert teacher.labels == 0
+    action, distribution = teacher.predict({}, deterministic=True)
+    assert distribution is None
+    np.testing.assert_array_equal(action, np.zeros(dim, dtype=np.float32))
+    # an env that reports no read-back (the AI had not started yet) labels nothing
+    assert teacher.label_after_step([{}]) is None
+    assert teacher.labels == 0
+    np.testing.assert_allclose(teacher.label_after_step([{"applied_action": label}]),
+                               label)
+    assert teacher.labels == 1
 
 
 def test_online_init_adapts_to_the_model_layout(tmp_path, tiny_env):
