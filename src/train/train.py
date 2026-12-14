@@ -29,9 +29,6 @@ route channels (next/attack/turns - the delta to the next route waypoint,
 the attack angle, and the upcoming route turns; the default). ``--beams``
 observes the 20 derived ultrasonic beams instead of the BEV image - a policy
 reads one or the other, never both, since the beams come from the image.
-``--road-beams`` keeps those 20 beams but measures them from the edge of the
-road surface the car is on rather than the LiDAR returns, falling back to the
-LiDAR beams once the car leaves its route.
 ``--no-route-obs`` (online) drops the route channels, and ``--frames N`` adds
 frame history: every channel carries the last N frames (SB3's VecFrameStack;
 the count is saved in the model, so ``drive`` picks it up by itself). ``--ai-data`` also
@@ -183,11 +180,6 @@ def main() -> None:
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
-    p.add_argument("--road-beams", action="store_true",
-                   help="derive the 20 beams from the edge of the road surface "
-                        "the car is on (the navigraph the debug window outlines) "
-                        "instead of the LiDAR BEV; implies --beams, and falls "
-                        "back to the LiDAR beams once the car leaves its route")
     p.add_argument("--distance-cap-kmh", type=float, default=None,
                    help="the speed (kph) beyond which the route-progress reward "
                         "stops growing: one step pays for at most the metres "
@@ -273,16 +265,6 @@ def main() -> None:
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
-    p.add_argument("--road-beams", action="store_true",
-                   help="derive the 20 beams from the edge of the road surface "
-                        "the car was on (the cached navigraph, see --roads) "
-                        "instead of the recorded LiDAR BEV; implies --beams, and "
-                        "falls back to the LiDAR beams for frames recorded off "
-                        "the episode's route")
-    p.add_argument("--roads", type=str, default=None,
-                   help="the cached road network (.npz) the road beams read "
-                        "(default: data/roads/<level>.npz, fetched from the game "
-                        "and cached if missing)")
     p.add_argument("--frames", type=int, default=1,
                    help="imitate with the last N frames of every channel as "
                         "the observation (the recorded episodes stay "
@@ -310,10 +292,6 @@ def main() -> None:
                    help="show a live cv2 debug window (BEV + beams + "
                         "telemetry) on a background thread, so the agent "
                         "loop is not slowed (needs a display)")
-    p.add_argument("--road-beams", action="store_true",
-                   help="derive the 20 beams from the edge of the road surface "
-                        "the car is on instead of the LiDAR BEV (only applies "
-                        "when the model observes the beams)")
     p.set_defaults(func=cmd_drive)
 
     p = sub.add_parser("bootstrap",
