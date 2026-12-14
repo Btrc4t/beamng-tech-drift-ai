@@ -1398,10 +1398,11 @@ def test_regen_offline_roundtrip():
     offset = 9.0
     t20 = offset + np.arange(T) * 0.05
     v = _synthetic_speed(t20)                 # m/s at each step
-    # the original LiDAR: street-level returns everywhere (the correction must
+    # the original LiDAR: street-level returns everywhere, just under the curb
+    # height so the correction has something to flatten (the correction must
     # flatten the road surface to the street level and leave the off-road
     # returns untouched - not replace them with the road network)
-    street = BEV_CURB_LEVEL - 1
+    street = BEV_ROAD_LEVEL + BEV_CURB_LEVEL - 1
     bev = np.full((T, 1, BEV_N, BEV_N), street, np.uint8)
     ffb = np.zeros((T, 1), np.float32)
     ep = {

@@ -355,11 +355,11 @@ channels the `.rpl` doesn't carry (the force feedback, the per-step damage)
 are reused from the original episode. The road network, rasterized from the
 cached navigraph, is recomputed too, as the reference that corrects the BEV.
 
-The `bev` channel is the corrected LiDAR traced by the beams: the original
-episode's LiDAR BEV, corrected against the road network, then filled behind
-every surface a beam hits (the wedge widens with range to the edge of the grid,
-and is wider for the beams pointing behind the car), with the road network
-cells left as the road. The beams are re-computed on the result.
+The `bev` channel is the corrected LiDAR: the original episode's LiDAR BEV,
+corrected against the road network (road cells reading below the curb level
+become the street level, curbs and walls stay), with the episode's route
+centerline painted on it at 0 wherever the road is clear. The beams are
+re-computed on the result.
 The `--lidar` option plays each `.rpl` in the game and reads the LiDAR sensor again live to re-create the BEV - it needs the game.
 
 For the road network data, the game is used once to place the road network

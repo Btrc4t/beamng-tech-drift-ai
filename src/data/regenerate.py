@@ -64,7 +64,9 @@ import numpy as np
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ANGLE_MAX,
+    BEV_LEVELS,
     BEV_N,
+    BEV_ROAD_LEVEL,
     DEFAULT_LEVEL,
     DEFAULT_STEERING_WHEEL_LOCK,
     MAX_GEAR,
@@ -77,7 +79,9 @@ from beamng_tech_env.core.obs import (
     bev_rotation_angle,
     correct_lidar_bev,
     derive_imu,
+    draw_route_line,
     drift_from_state,
+    reanchor_bev,
     state_snapshot,
 )
 from beamng_tech_env.core.reward import compute_reward
@@ -85,6 +89,7 @@ from beamng_tech_env.core.roads import (
     Navigraph,
     Route,
     car_grid_axes,
+    route_line_mask,
 )
 from beamng_tech_env.core.rpl import RplTrajectory, game_save_dir, quat_to_axes
 from beamng_tech_env.wrappers import (
@@ -465,11 +470,17 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         # for a bare .rpl with no LiDAR - the road network itself (road
         # surface = road level, off-road = obstacle)
         lidar = (
-            bev_in[i] if bev_in is not None else ((1.0 - road) * 255.0).astype(np.uint8)[None, ...]
+            reanchor_bev(bev_in[i]) if bev_in is not None
+            else np.where(road > 0.5, BEV_ROAD_LEVEL, BEV_LEVELS).astype(np.uint8)[None, ...]
         )
         # the corrected LiDAR BEV, exactly as the live env builds it
-        # (core.rig.get_obs): the road-corrected grid, nothing painted behind it
-        bev.append(correct_lidar_bev(lidar, road))
+        # (core.rig.get_obs): the road-corrected grid, then the route's
+        # centerline painted on it, nothing painted behind that
+        corrected = correct_lidar_bev(lidar, road)
+        if route is not None and route.centerline is not None:
+            corrected = draw_route_line(corrected, route_line_mask(
+                route.centerline, state["pos"], fwd=fwd, left=left))
+        bev.append(corrected)
         action_hist.append(action)
         reward_hist.append(reward)
         info_hist.append({"reward_components": comps, "applied_action": action})
