@@ -33,9 +33,9 @@ class TinyDriftEnv(gym.Env):
             "airspeed": spaces.Box(0.0, 1.0, (1,), np.float32),
             "gear": spaces.Box(0.0, 1.0, (1,), np.float32),
             "steering": spaces.Box(-1.0, 1.0, (1,), np.float32),
-            "next": spaces.Box(-1.0, 1.0, (3,), np.float32),
             "attack": spaces.Box(-1.0, 1.0, (1,), np.float32),
-            "turns": spaces.Box(-1.0, 1.0, (3,), np.float32),
+            "turn": spaces.Box(-1.0, 1.0, (1,), np.float32),
+            "speed": spaces.Box(-1.0, 1.0, (1,), np.float32),
             "bev": spaces.Box(0, 255, bev, np.uint8),
         })
         # match the real env's action layout: one [0, 1] value per steering
@@ -68,11 +68,11 @@ class TinyDriftEnv(gym.Env):
             "airspeed": rng.random((1,)).astype(np.float32),
             "gear": np.array([(gear + 1) / 7.0], dtype=np.float32),
             "steering": np.array([min(1.0, self._t * 0.25) * 2.0 - 1.0], np.float32),
-            # the route channels: a time-varying "next" (the gate gets
-            # closer), the rest neutral
-            "next": np.array([0.0, min(1.0, self._t * 0.25), 0.0], np.float32),
+            # the route channels: a time-varying "speed" (the car closing on
+            # the route's target speed), the rest neutral
             "attack": np.zeros(1, np.float32),
-            "turns": np.zeros(3, np.float32),
+            "turn": np.zeros(1, np.float32),
+            "speed": np.array([min(1.0, self._t * 0.25)], np.float32),
             "bev": rng.integers(0, 256, (1, BEV_N, BEV_N), dtype=np.uint8),
         }
 

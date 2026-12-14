@@ -1,7 +1,7 @@
 """Offline training on a recorded dataset (no game required).
 
 The observation is the dataset's channels: the env's float channels plus the
-LiDAR BEV image and the route channels (next/attack/turns) when the dataset
+LiDAR BEV image and the route channels (attack/turn/speed) when the dataset
 carries them; ``--beams`` swaps the BEV image for 20 derived ultrasonic beams
 
 ``train.py offline --algo {ppo,td3}`` - behavior cloning (SB3): PPO imitates

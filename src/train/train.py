@@ -25,8 +25,9 @@ weights; resume with ``--init <saved zip>`` (the step counter restarts, so
 pass the remaining steps in ``--steps``).
 
 The observation is the env's float channels plus the LiDAR BEV image and the
-route channels (next/attack/turns - the delta to the next route waypoint,
-the attack angle, and the upcoming route turns; the default). ``--beams``
+route channels (attack/turn/speed - the attack angle on the centerline, the
+turn of the next `TURN_AHEAD_M` metres of route, and the car's difference from
+the speed the route asks for at this pose; the default). ``--beams``
 observes the 20 derived ultrasonic beams instead of the BEV image - a policy
 reads one or the other, never both, since the beams come from the image.
 ``--no-route-obs`` (online) drops the route channels, and ``--frames N`` adds
@@ -191,7 +192,7 @@ def main() -> None:
                         "respawn pose and starts at a fresh waypoint (default "
                         "0.05; 0 keeps the pose it stopped at)")
     p.add_argument("--no-route-obs", action="store_true",
-                   help="don't add the route channels (next/attack/turns) to "
+                   help="don't add the route channels (attack/turn/speed) to "
                         "the observation (they are on by default)")
     p.add_argument("--frames", type=int, default=1,
                    help="observe the last N frames of every channel (the BEV "

@@ -263,7 +263,7 @@ def main(argv=None) -> None:
                    ai_speed=args.ai_speed,
                    ai_aggression=args.ai_aggression,
                    level=args.level)
-    # the route channels (next/attack/turns) are part of the default
+    # the route channels (attack/turn/speed) are part of the default
     # observation, so the collected episodes carry them
     from beamng_tech_env.wrappers import RouteObsWrapper
     env = RouteObsWrapper(env)

@@ -1447,12 +1447,12 @@ def test_regen_offline_roundtrip():
     assert "road_bev" not in out["obs"]
     # the route channels are neutral: this episode carries no recorded route
     # (routes are planned by the live pass, see _run_live)
-    assert out["obs"]["next"].shape == (T, 3)
     assert out["obs"]["attack"].shape == (T, 1)
-    assert out["obs"]["turns"].shape == (T, 3)
-    np.testing.assert_allclose(out["obs"]["next"], 0.0)
+    assert out["obs"]["turn"].shape == (T, 1)
+    assert out["obs"]["speed"].shape == (T, 1)
     np.testing.assert_allclose(out["obs"]["attack"], 0.0)
-    np.testing.assert_allclose(out["obs"]["turns"], 0.0)
+    np.testing.assert_allclose(out["obs"]["turn"], 0.0)
+    np.testing.assert_allclose(out["obs"]["speed"], 0.0)
     # the .rpl-derived channels are recomputed at the aligned time
     np.testing.assert_allclose(out["obs"]["airspeed"].reshape(-1),
                                v * 3.6 / AIRSPEED_MAX_KPH, atol=1e-2)
@@ -1601,10 +1601,13 @@ def test_regen_offline_carries_the_recorded_route():
     np.testing.assert_allclose(out["route_progress"][0], 0.0, atol=1e-3)
     np.testing.assert_allclose(out["route_progress"][-1], length, atol=2.0)
     assert np.all(np.diff(out["route_progress"]) > 0.0)
-    # the route runs past the car at every step, so the "next gate" channel is
-    # a real delta the whole episode
-    assert np.isfinite(out["obs"]["next"]).all()
-    assert (np.abs(out["obs"]["next"]).sum(axis=1) > 0.0).all()
+    # the route channels are read off the recorded line for the whole episode:
+    # the driving is straight, so nothing bends, and the car is well under the
+    # speed a straight asks for, so the speed channel is a real delta
+    assert np.isfinite(out["obs"]["attack"]).all()
+    np.testing.assert_allclose(out["obs"]["turn"], 0.0, atol=1e-6)
+    assert np.isfinite(out["obs"]["speed"]).all()
+    assert (np.abs(out["obs"]["speed"]) > 0.0).all()
     # the reward now has a route component (progress along the route)
     assert any(c["reward_components"]["wp_delta"] > 0.0 for c in out["info"][:10])
 

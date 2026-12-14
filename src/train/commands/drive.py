@@ -2,7 +2,7 @@
 
 ``train.py drive`` loads a saved PPO/TD3 model (.zip) and drives the game
 with it, deterministically. The env is wrapped to match the model's
-observation: RouteObsWrapper (the route channels next/attack/turns) when the
+observation: RouteObsWrapper (the route channels attack/turn/speed) when the
 model consumes them (the default training observation), BeamsWrapper when it
 consumes the 20 derived beams instead of the BEV image, and the same frame
 stacking it was trained with (read off the model's observation space, so a
@@ -37,7 +37,7 @@ def cmd_drive(args) -> None:
     if space is None:
         space = algo.load(model_path, verbose=0).observation_space
     use_beams = "beams" in space.spaces
-    use_route_obs = "turns" in space.spaces
+    use_route_obs = "attack" in space.spaces or "speed" in space.spaces
     # the frame count the model was trained with: stacking multiplies one axis
     # of every channel by that count, so it is readable off the saved space
     from beamng_tech_env.envs.base import make_observation_space

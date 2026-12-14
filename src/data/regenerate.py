@@ -12,7 +12,7 @@ Two modes:
   network (a bare ``.rpl`` has no LiDAR returns, so there the road BEV is
   the LiDAR: road surface = road level, off-road = obstacle). The route is the
   one a live pass recorded with the episode (its centerline and gates, rebuilt
-  verbatim), so the route channels (next/attack/turns) and the route-based part
+  verbatim), so the route channels (attack/turn/speed) and the route-based part
   of the reward are the real ones; an episode with no recorded route reads
   neutral. The
   episode's step grid (20 Hz) is kept; the ``.rpl`` is aligned to it first,
@@ -301,7 +301,7 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
 
     obs = {
         k: []
-        for k in ("rpm", "imu_acc", "imu_angvel", "drift_angle", "airspeed", "is_shifting", "gear", "steering", "next", "attack", "turns")
+        for k in ("rpm", "imu_acc", "imu_angvel", "drift_angle", "airspeed", "is_shifting", "gear", "steering", "attack", "turn", "speed")
     }
     ffb, bev = [], []
     action_hist, reward_hist, info_hist = [], [], []
@@ -367,10 +367,11 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
                 track_s = float(on_route)
             progress = float(route.progress(state["pos"]))
             attack = route.attack_angle(state["pos"], state["dir"], track_s)
-            channels = route_channels(route, state["pos"], state["dir"], track_s)
-        obs["next"].append(channels["next"])
+            channels = route_channels(route, state["pos"], state["dir"], track_s,
+                                      airspeed=drift["airSpeed"])
         obs["attack"].append(channels["attack"])
-        obs["turns"].append(channels["turns"])
+        obs["turn"].append(channels["turn"])
+        obs["speed"].append(channels["speed"])
         progress_hist.append(progress)
         # the wheel position the replay actually had, in the steering axes'
         # convention (the recorded electrics angle is negated
@@ -516,9 +517,9 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         "bev": np.array(bev, np.uint8),
         # the route channels recomputed from the rebuilt route at each .rpl
         # pose; neutral when the source episode recorded no route
-        "next": np.array(obs["next"], np.float32),
         "attack": np.array(obs["attack"], np.float32),
-        "turns": np.array(obs["turns"], np.float32),
+        "turn": np.array(obs["turn"], np.float32),
+        "speed": np.array(obs["speed"], np.float32),
     }
     meta = {}
     if ep is not None:

@@ -686,7 +686,7 @@ def _tb_spawn_obs(bev_event, scalars, space_obs):
         "steering":    np.array([val("episode_start/steering", d["steering"])], np.float32),
         "bev":         bev,
     }
-    for key, size in (("next", 3), ("attack", 1), ("turns", 3)):
+    for key, size in (("attack", 1), ("turn", 1), ("speed", 1)):
         if key not in space_obs.spaces:
             continue
         if size == 1:
@@ -864,7 +864,6 @@ def _render_chunk(args):
     import cv2
     from beamng_tech_env import debug
     from beamng_tech_env.core.constants import (
-        NEXT_DELTA_MAX,
         ROUTE_ANGLE_MAX,
     )
 
@@ -875,10 +874,9 @@ def _render_chunk(args):
         traces[label].extend(values[:start])
     # the route telemetry the live window reads from the rig: the recorded
     # (normalized, clipped) obs channels, scaled back to the panel's raw units
-    # (metres / degrees). Datasets without the channels render them blank.
-    next_arr = obs.get("next")
+    # (degrees). Datasets without the channels render them blank.
     attack_arr = obs.get("attack")
-    turns_arr = obs.get("turns")
+    turn_arr = obs.get("turn")
     # the route geometry (world coords) + the per-step BEV pose, recorded for
     # the offline route render; None on datasets without a route / pose.
     centerline = (route or {}).get("centerline")
@@ -894,13 +892,12 @@ def _render_chunk(args):
         # the route in the BEV for this frame: the recorded world geometry
         # transformed by the recorded pose (the live window's transform);
         # blank when the episode has no route or the pose is unavailable.
-        cl = wp = car_pos = None
+        cl = wp = None
         if (centerline is not None and bev_pos is not None
                 and np.isfinite(bev_pos[t]).all()
                 and np.isfinite(bev_fwd[t]).all()
                 and np.isfinite(bev_left[t]).all()):
             pos_t, fwd_t, left_t = bev_pos[t], bev_fwd[t], bev_left[t]
-            car_pos = [float(v) for v in pos_t]
             if centerline.shape[0] >= 2:
                 cl = _to_bev_grid(centerline, pos_t, fwd_t, left_t)
             if (waypoints is not None and waypoints.shape[0]
@@ -909,13 +906,11 @@ def _render_chunk(args):
                       "state": states[t]}
         payload = debug._payload_from(
             obs_t, action=action[t], reward=float(reward[t]), bev=None,
-            centerline=cl, waypoints=wp, car_pos=car_pos,
-            next_wp_delta=(np.asarray(next_arr[t]) * NEXT_DELTA_MAX).tolist()
-            if next_arr is not None else None,
+            centerline=cl, waypoints=wp,
             attack_angle=(float(attack_arr[t].reshape(-1)[0])
                           * ROUTE_ANGLE_MAX) if attack_arr is not None else None,
-            turn_windows=(np.asarray(turns_arr[t]) * ROUTE_ANGLE_MAX).tolist()
-            if turns_arr is not None else None)
+            turn_ahead=(float(turn_arr[t].reshape(-1)[0]) * ROUTE_ANGLE_MAX)
+            if turn_arr is not None else None)
         frames[i] = debug._render_frame(cv2, payload, traces, layout)
     return (layout.width, layout.height, frames)
 

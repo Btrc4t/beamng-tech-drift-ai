@@ -28,7 +28,7 @@ class StepEnv(gym.Env):
     def __init__(self, horizon=6):
         self.observation_space = gym.spaces.Dict({
             "rpm": gym.spaces.Box(0.0, 1.0, (1,), np.float32),
-            "turns": gym.spaces.Box(-1.0, 1.0, (3,), np.float32),
+            "speed": gym.spaces.Box(-1.0, 1.0, (1,), np.float32),
             "bev": gym.spaces.Box(0, 255, (1, BEV_N, BEV_N), np.uint8),
         })
         self.action_space = gym.spaces.Box(-1.0, 1.0, (3,), np.float32)
@@ -42,7 +42,7 @@ class StepEnv(gym.Env):
 
     def _obs(self):
         return {"rpm": np.array([self._t / 10.0], np.float32),
-                "turns": np.full(3, self._t / 10.0, np.float32),
+                "speed": np.array([self._t / 10.0], np.float32),
                 "bev": np.full((1, BEV_N, BEV_N), self._t, np.uint8)}
 
     def step(self, action):
@@ -81,7 +81,7 @@ def test_stacking_keeps_the_bev_an_image():
     assert space.spaces["bev"].shape == (FRAMES, BEV_N, BEV_N)
     assert space.spaces["bev"].dtype == np.uint8
     assert space.spaces["rpm"].shape == (FRAMES,)
-    assert space.spaces["turns"].shape == (FRAMES * 3,)
+    assert space.spaces["speed"].shape == (FRAMES,)
     assert is_image_space(space.spaces["bev"])
     # the offline path builds the same space for its replay buffer
     assert space == stacked_space(StepEnv().observation_space, FRAMES)
@@ -99,9 +99,7 @@ def test_stacking_orders_oldest_first_and_zero_pads_the_start():
     assert [int(p[0, 0]) for p in obs["bev"][0]] == [1, 2, 3]
     # the vector channels concatenate the same way: one block per frame
     np.testing.assert_allclose(obs["rpm"][0], [0.1, 0.2, 0.3])
-    np.testing.assert_allclose(obs["turns"][0],
-                               np.concatenate([np.full(3, t / 10.0)
-                                               for t in range(1, 4)]))
+    np.testing.assert_allclose(obs["speed"][0], [t / 10.0 for t in range(1, 4)])
 
 
 def test_offline_window_matches_the_online_stack():
@@ -162,7 +160,7 @@ def test_replay_buffer_observes_the_window(tiny_env, tmp_path):
     # from it
     bev_shape = tiny_env.observation_space.spaces["bev"].shape
     assert space.spaces["bev"].shape == (FRAMES, *bev_shape[1:])
-    assert space.spaces["turns"].shape == (FRAMES * 3,)
+    assert space.spaces["speed"].shape == (FRAMES,)
     assert all(space.contains({k: v[i][0] for k, v in buffer.observations.items()})
                for i in range(buffer.pos))
     # the first step of an episode has no history: the stack is zero-padded and

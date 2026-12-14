@@ -1,7 +1,7 @@
 """Online training against the live game (PPO or TD3).
 
 The observation is the env's float channels plus the LiDAR BEV image and the
-route channels (next/attack/turns, via RouteObsWrapper - the default);
+route channels (attack/turn/speed, via RouteObsWrapper - the default);
 ``--beams`` swaps the BEV image for 20 derived ultrasonic beams;
 ``--no-route-obs`` drops
 the route channels, and ``--frames N`` gives the policy
@@ -577,7 +577,7 @@ def cmd_online(args) -> None:
     def _wrap_sub_env(env):
         if use_route_obs:
             # the default observation: the BEV image plus the route channels
-            # (next/attack/turns)
+            # (attack/turn/speed)
             env = RouteObsWrapper(env)
         if use_beams:
             # the beams observation swaps the BEV image for 20 ultrasonic beams;

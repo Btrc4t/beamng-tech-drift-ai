@@ -230,7 +230,7 @@ def observation_layout(space, base_space=None):
 
     ``beams`` is True when the layout carries the 20 derived ultrasonic beams
     instead of the LiDAR BEV image, ``route_obs`` when it carries the route
-    channels (next/attack/turns), and ``frames`` how many frames it stacks,
+    channels (attack/turn/speed), and ``frames`` how many frames it stacks,
     read off ``base_space`` (the unstacked env space). A beams-only model has no
     image channel to compare against, so its frame count falls back to its beam
     channel's length over the 20 beams. This is what tells a run which flags a
@@ -242,7 +242,7 @@ def observation_layout(space, base_space=None):
         shape = space.spaces["beams"].shape
         if shape and shape[0] % N_BEAMS == 0:
             frames = shape[0] // N_BEAMS
-    return "beams" in keys, {"next", "attack", "turns"} <= keys, frames
+    return "beams" in keys, {"attack", "turn", "speed"} <= keys, frames
 
 
 def online_flags(algo: str, use_beams: bool = False, route_obs: bool = True,
