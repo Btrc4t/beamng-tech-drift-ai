@@ -452,6 +452,17 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
             attack_delta = abs(float(prev_attack)) - abs(float(attack))
         prev_progress = on_route
         prev_attack = attack
+        # how far this pose sits from the route's centerline: the reward fades to
+        # 0 across CENTERLINE_CORRIDOR metres of it (see reward.corridor_factor)
+        centerline_dist = (float("nan") if route is None
+                           else route.centerline_distance(state["pos"]))
+        # the speed the route asks for at this pose, read off the same rebuilt
+        # route the live env uses: the reward pays for matching it, so an
+        # offline episode has to be scored with the same ideal speed (see
+        # core.roads.Route.ideal_speed)
+        ideal_speed = (float("nan") if route is None
+                       else route.ideal_speed(state["pos"], drift["airSpeed"],
+                                            on_route))
         reward, comps = compute_reward(
             distance,
             drift["scoreAdded"],
@@ -461,6 +472,9 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
             reversing=drift["reversing"],
             attack_delta=attack_delta,
             off_route=off_route,
+            centerline_dist=centerline_dist,
+            airspeed=drift["airSpeed"],
+            ideal_speed=ideal_speed,
         )
         if "ffb" in obs_in:
             ffb.append(obs_in["ffb"][i])

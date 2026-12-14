@@ -1123,6 +1123,66 @@ def test_compute_reward_distance_cap():
     assert comps["wp_delta"] == pytest.approx(2.0)
 
 
+def test_compute_reward_speed_term():
+    from beamng_tech_env.core.constants import (
+        ALIGN_REWARD_RATE,
+        CENTERLINE_CORRIDOR,
+        SPEED_REWARD_MAX,
+        SPEED_TOLERANCE,
+        WAYPOINT_RATE,
+    )
+    from beamng_tech_env.core.reward import compute_reward, speed_factor
+
+    # holding the speed the route asks for pays the whole speed term
+    total, comps = compute_reward(0.5, 0.0, 0.0, 0.5,
+                                  airspeed=60.0, ideal_speed=60.0)
+    assert comps["speed_factor"] == 1.0
+    assert comps["speed_reward"] == SPEED_REWARD_MAX
+    assert total == pytest.approx(WAYPOINT_RATE * 0.5 + SPEED_REWARD_MAX)
+
+    # over and under the ideal speed cost the same, and proportionally
+    over = compute_reward(0.5, 0.0, 0.0, 0.5, airspeed=70.0, ideal_speed=60.0)
+    under = compute_reward(0.2, 0.0, 0.0, 0.2, airspeed=50.0, ideal_speed=60.0)
+    edge = pytest.approx(1.0 - 10.0 / (60.0 * SPEED_TOLERANCE))
+    assert over[1]["speed_factor"] == under[1]["speed_factor"] == edge
+    assert over[0] - under[0] == pytest.approx(
+        WAYPOINT_RATE * (0.5 - 0.2))
+
+    # at the tolerance edge and beyond there is nothing to earn, and a parked
+    # car in front of an empty straight earns no speed reward
+    assert speed_factor(120.0, 60.0) == 0.0
+    assert speed_factor(30.0, 60.0) == 0.0
+    assert speed_factor(0.0, 90.0) == 0.0
+
+    # no route means no ideal speed, so the term is 0 rather than a free 1.0
+    assert speed_factor(50.0, None) == 0.0
+    assert speed_factor(50.0, float("nan")) == 0.0
+    total, comps = compute_reward(0.5, 0.0, 0.0, 0.5)
+    assert comps["speed_reward"] == 0.0
+    assert comps["ideal_speed_kph"] == 0.0
+
+    # off the route, the speed term goes with the rest of the route terms
+    total, comps = compute_reward(0.5, 0.0, 0.0, 0.5, off_route=True,
+                                  airspeed=60.0, ideal_speed=60.0)
+    assert comps["speed_reward"] == 0.0
+    assert total == 0.0
+
+    # out of the centerline corridor it fades with them too
+    total, comps = compute_reward(0.5, 0.0, 0.0, 0.5,
+                                  centerline_dist=CENTERLINE_CORRIDOR,
+                                  airspeed=60.0, ideal_speed=60.0)
+    assert comps["corridor_factor"] == 0.0
+    assert comps["speed_reward"] == 0.0
+    assert total == 0.0
+
+    # a reversing car is not driving the route, so only the alignment gain pays
+    total, comps = compute_reward(0.5, 0.0, 0.0, 0.0, reversing=True,
+                                  attack_delta=10.0,
+                                  airspeed=60.0, ideal_speed=60.0)
+    assert comps["speed_reward"] == 0.0
+    assert total == pytest.approx(ALIGN_REWARD_RATE * 10.0)
+
+
 def test_compute_reward_multipliers():
     from beamng_tech_env.core.constants import (
         DRIFT_REWARD_MAX,
