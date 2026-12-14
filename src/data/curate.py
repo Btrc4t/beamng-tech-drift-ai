@@ -744,10 +744,10 @@ def cmd_synthetic(args):
 
     Each transition pairs a real spawn observation with a launch action that
     engages a gear (``--first-gear-prob`` chance of 1st gear, else reverse) with
-    ``--throttle`` as that gear's value - the gear channel is the throttle, so
-    the two are one and the same action. This teaches the policy to shift out of
-    neutral on the first observation, where the recorded data is sparse and
-    weak."""
+    ``--throttle`` as the throttle that gear's value encodes - the gear channel
+    carries the throttle, so the two are one and the same action. This teaches
+    the policy to shift out of neutral on the first observation, where the
+    recorded data is sparse and weak."""
     data_dir = resolve_dataset(args.data)
     # the synthetic launch folder lives at the data root, as a sibling of the
     # datasets (e.g. data/synthetic, not data/human/synthetic)

@@ -52,7 +52,7 @@ from gymnasium import spaces
 from data.collector import _arrays_to_obs
 
 # the action layout the env uses: two steering axes (left, right), brake,
-# parking brake, one value per allowed gear (that gear value is also the
+# parking brake, one value per allowed gear (the gear's engaged band is the
 # throttle - there is no separate throttle pedal)
 ACTION_DIM = STEERING_AXES + 2 + len(ALLOWED_GEARS)
 
