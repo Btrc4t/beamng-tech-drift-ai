@@ -417,10 +417,30 @@ class GrowthFrameStack(VecEnvWrapper):
             history.append(self._single(observations, env_idx))
         return self._batched(self._stacked(i) for i in range(self.num_envs))
 
+    def _stacked_terminal(self, env_idx, terminal):
+        """A finished episode's last observation in the stacked layout.
+
+        SB3 swaps ``info["terminal_observation"]`` into the transition it
+        writes to the replay buffer, so it has to be stacked like every other
+        observation or the buffer's assignment fails on a size mismatch.
+        """
+        history = self.history[env_idx]
+        # the terminal frame is not in the history yet (the vec env already
+        # replaced it with the next episode's first observation)
+        history.append(terminal)
+        try:
+            return self._stacked(env_idx)
+        finally:
+            history.pop()
+
     def step_wait(self):
         observations, rewards, dones, infos = self.venv.step_wait()
         for env_idx in range(self.num_envs):
             if dones[env_idx]:
+                terminal = infos[env_idx].get("terminal_observation")
+                if terminal is not None:
+                    infos[env_idx]["terminal_observation"] = self._stacked_terminal(
+                        env_idx, terminal)
                 # the observation of a finished episode is the first frame of
                 # the next one: its history starts over, and the offsets that
                 # reach past it read as zeros

@@ -164,6 +164,29 @@ def test_a_deep_stack_reads_the_history_at_those_offsets():
                                [1, 4, 6, 7, 8, 9])
 
 
+def test_the_terminal_observation_is_stacked_too():
+    """A finished episode's last observation reaches SB3 in the stacked layout.
+
+    SB3 swaps ``info["terminal_observation"]`` into the transition it writes to
+    the replay buffer, so an unstacked one (the inner vec env's own shape) is
+    too short for the buffer's channel and the store blows up on the mismatch.
+    """
+    stack = frame_stack(DummyVecEnv([lambda: StepEnv(horizon=4)]), FRAMES)
+    stack.reset()
+    for _ in range(3):
+        obs, _, dones, infos = stack.step(np.zeros((1, 3), np.float32))
+    assert dones[0]
+    terminal = infos[0]["terminal_observation"]
+    assert stack.observation_space.contains(terminal)
+    for key, space in stack.observation_space.spaces.items():
+        assert terminal[key].shape == space.shape, key
+    # the frames are the finished episode's last steps, oldest first
+    np.testing.assert_allclose(terminal["rpm"], [0.2, 0.3, 0.4])
+    assert [int(p[0, 0]) for p in terminal["bev"]] == [2, 3, 4]
+    # the observation handed back is already the next episode's first frame
+    np.testing.assert_allclose(obs["rpm"][0], [0.0, 0.0, 0.1])
+
+
 def test_the_offline_window_samples_the_same_offsets_as_the_online_stack():
     """Behavior cloning and the online vec env agree frame by frame once the
     history is deeper than the consecutive window."""
