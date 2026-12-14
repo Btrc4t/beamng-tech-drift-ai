@@ -4,6 +4,10 @@ The observation is the dataset's channels: the env's float channels plus the
 LiDAR BEV image and the route channels (attack/turn/speed) when the dataset
 carries them; ``--beams`` swaps the BEV image for 20 derived ultrasonic beams
 instead, each one the distance to the first raised LiDAR return along its
+bearing. ``--frames N`` feeds the policy N frames of every channel, taken at
+the growth-rate offsets back from each step (0, 1, 2, 3, 5, 8 ...); the
+recorded episodes stay single-frame and the window is built per step, exactly
+as the online stack does it.
 
 ``train.py offline --algo {ppo,td3}`` - behavior cloning (SB3): PPO imitates
 the recorded actions by maximising their log-likelihood; TD3 is deterministic,
@@ -57,9 +61,10 @@ def make_dummy_env(obs_space: gym.spaces.Space, act_space: gym.spaces.Space) -> 
 def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1):
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
     mode: "beams" (20 floats, the default) or the raw "bev" image, with every
-    step observed as the last ``frames`` frames of each channel (1 = no
-    stacking). ``done`` is the terminated flag and each info carries
-    TimeLimit.truncated so SB3 bootstraps across truncations.
+    step observed as the ``frames`` frames at the growth-rate offsets back from
+    it (0, 1, 2, 3, 5, 8, ...; 1 = no stacking). ``done`` is the terminated flag
+    and each info carries TimeLimit.truncated so SB3 bootstraps across
+    truncations.
 
     The buffer is the whole dataset and stays on the CPU: the training loop
     moves each sampled batch to the training device, so a run on the GPU never

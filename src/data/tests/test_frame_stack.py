@@ -1,19 +1,22 @@
 """Frame stacking: the online vec-env stack, the offline per-step window, and
 the frame count read back off a saved model's observation space.
 
-The point of these tests is that all three sides agree on SB3's convention:
-each channel grows along its stack axis (an image on the channel axis, anything
-else on its last axis), oldest frame first, and a fresh stack is zero-padded.
+The point of these tests is that all three sides agree on the convention: each
+channel grows along its stack axis (an image on the channel axis, anything else
+on its last axis), oldest frame first, and a fresh stack is zero-padded. The
+frames are the steps at the growth-rate (Fibonacci) offsets - 0, 1, 2, 3, 5, 8 -
+so a stack of N frames reaches further back than N consecutive steps.
 """
 import gymnasium as gym
 import numpy as np
+import pytest
 from stable_baselines3.common.preprocessing import is_image_space
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from data.collector import TrajectoryCollector
 from data.dataset import load_dataset
 from train.commands.offline import build_replay_buffer
-from train.common import frame_stack, infer_frames, stack_window, stacked_space
+from train.common import frame_offsets, frame_stack, infer_frames, stack_window, stacked_space
 
 FRAMES = 3
 BEV_N = 8
@@ -53,7 +56,7 @@ class StepEnv(gym.Env):
 def _stacked(steps, frames=FRAMES):
     """Run the steps of a fresh env through the online stacker (the same vec env
     the training uses) and return the stacked observation of every step."""
-    venv = frame_stack(DummyVecEnv([lambda: StepEnv()]), frames)
+    venv = frame_stack(DummyVecEnv([lambda: StepEnv(horizon=len(steps) + 1)]), frames)
     obs = venv.reset()
     out = [{k: v[0] for k, v in obs.items()}]
     for _ in range(len(steps) - 1):
@@ -134,6 +137,46 @@ def test_window_grows_each_channel_on_its_stack_axis():
         for key, channel in space.spaces.items():
             assert window[key].shape == stacked.spaces[key].shape, key
             assert stacked.spaces[key].contains(window[key]), key
+
+
+def test_the_frames_are_the_growth_rate_offsets():
+    """The frame offsets are the Fibonacci steps: current, 1 back, 2 back, 3,
+    5, 8 - so six frames cover nine steps instead of six."""
+    assert frame_offsets(1) == (0,)
+    assert frame_offsets(2) == (0, 1)
+    assert frame_offsets(4) == (0, 1, 2, 3)
+    assert frame_offsets(6) == (0, 1, 2, 3, 5, 8)
+    assert frame_offsets(9) == (0, 1, 2, 3, 5, 8, 13, 21, 34)
+    with pytest.raises(ValueError):
+        frame_offsets(0)
+
+
+def test_a_deep_stack_reads_the_history_at_those_offsets():
+    """The online stack picks the frames at the growth-rate offsets and pads the
+    ones that reach past the start of the episode with zeros."""
+    frames = 6
+    stack = _stacked(list(range(9)), frames)  # nine steps of one fresh episode
+    np.testing.assert_allclose(stack[0]["rpm"], [0.0] * (frames - 1) + [0.1])
+    # at step 9 the frames are the steps 1, 4, 6, 7, 8 and 9 (offsets 8, 5, 3,
+    # 2, 1, 0), oldest first
+    np.testing.assert_allclose(stack[-1]["rpm"], [0.1, 0.4, 0.6, 0.7, 0.8, 0.9])
+    np.testing.assert_allclose([int(p[0, 0]) for p in stack[-1]["bev"]],
+                               [1, 4, 6, 7, 8, 9])
+
+
+def test_the_offline_window_samples_the_same_offsets_as_the_online_stack():
+    """Behavior cloning and the online vec env agree frame by frame once the
+    history is deeper than the consecutive window."""
+    frames = 6
+    env = StepEnv(horizon=20)
+    steps = [env.reset()[0]] + [env.step(np.zeros(3))[0] for _ in range(9)]
+    stacked = _stacked(steps, frames)
+    space = StepEnv().observation_space
+    for i in range(len(steps)):
+        window = stack_window(steps, i, frames, space)
+        for key in steps[i]:
+            np.testing.assert_allclose(window[key], stacked[i][key],
+                                       err_msg=f"{key} at step {i}")
 
 
 def test_infer_frames_reads_the_count_back_off_the_space():

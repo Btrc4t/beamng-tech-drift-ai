@@ -8,6 +8,7 @@ import base64
 import json
 import pickle
 import zipfile
+from collections import deque
 from enum import Enum
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import torch as th
 from beamng_tech_env.core.constants import N_BEAMS
 from stable_baselines3 import PPO, TD3
 from stable_baselines3.common.preprocessing import is_image_space
-from stable_baselines3.common.vec_env import VecFrameStack
+from stable_baselines3.common.vec_env import VecEnvWrapper
 from stable_baselines3.common.vec_env.stacked_observations import StackedObservations
 from stable_baselines3.ppo import MultiInputPolicy as PpoPolicy
 from stable_baselines3.td3 import MultiInputPolicy as Td3Policy
@@ -316,20 +317,117 @@ def _latest_bc_model(models_root: Path, algo: str) -> Path | None:
 
 
 # -- frame stacking (the SB3 convention) ------------------------------------
+def frame_offsets(frames: int) -> tuple[int, ...]:
+    """How far back in time each of the ``frames`` stacked frames sits.
+
+    The history is sampled at the growth-rate (Fibonacci) offsets instead of
+    the last ``frames`` consecutive steps: the current step, one back, two
+    back, three back, five, eight, thirteen ... The same frame count then spans
+    a much longer stretch of the episode, with the fine detail right where the
+    car is and the coarse context further behind it. The offsets are ascending,
+    so the current step comes first.
+    """
+    if frames < 1:
+        raise ValueError(f"frames must be at least 1, got {frames}")
+    offsets = [0, 1, 2]
+    while len(offsets) < frames:
+        offsets.append(offsets[-1] + offsets[-2])
+    return tuple(offsets[:frames])
+
+
 def frame_stack(venv, frames: int):
-    """Stack the last ``frames`` frames of every observation channel (SB3's
-    ``VecFrameStack``, at the vector-env layer).
+    """Stack ``frames`` frames of every observation channel, sampled at the
+    growth-rate offsets (see :func:`frame_offsets`).
 
     An image channel (the BEV) grows along its channel axis - (1, n, n)
-    becomes (frames, n, n), oldest frame first - so SB3 keeps recognising it
-    as an image and runs the CNN on it; every other channel grows along its
-    last axis, so a (3,) vector becomes (3 * frames,). A fresh stack (the start
-    of an episode) is zero-padded. ``frames == 1`` returns the vec env
+    becomes (frames, n, n), oldest frame first - so SB3 keeps recognising it as
+    an image and runs the CNN on it; every other channel grows along its last
+    axis, so a (1,) vector becomes (frames,). A frame reaching back past the
+    start of the episode is zero. ``frames == 1`` returns the vec env
     unchanged, so a run without stacking keeps the plain observation.
     """
     if frames < 1:
         raise ValueError(f"frames must be at least 1, got {frames}")
-    return VecFrameStack(venv, frames) if frames > 1 else venv
+    return GrowthFrameStack(venv, frames) if frames > 1 else venv
+
+
+class GrowthFrameStack(VecEnvWrapper):
+    """Frame stacking at the growth-rate offsets, in SB3's stacking layout.
+
+    Like SB3's ``VecFrameStack`` (image channels stacked on their channel axis,
+    everything else on the last axis, oldest frame first, zero padding before
+    the start of an episode) but the frames are the steps at the Fibonacci
+    offsets 0, 1, 2, 3, 5, 8 ... rather than the last ``frames`` consecutive
+    steps: ``--frames 6`` sees the current step and the ones 1, 2, 3, 5 and 8
+    back, which covers 9 seconds of driving at 20 Hz instead of 6.
+    """
+
+    def __init__(self, venv, frames: int):
+        if frames < 1:
+            raise ValueError(f"frames must be at least 1, got {frames}")
+        self.n_stack = frames
+        self.offsets = frame_offsets(frames)
+        self.base_space = venv.observation_space
+        super().__init__(venv, observation_space=stacked_space(venv.observation_space,
+                                                               frames))
+        # the last `deepest + 1` observations of every env, oldest first
+        self.history = [deque(maxlen=self.offsets[-1] + 1)
+                       for _ in range(venv.num_envs)]
+
+    def _single(self, observations, env_idx):
+        """One env's observation out of what the vec env returned: a batched
+        dict (one array per channel, leading env axis) or a per-env list."""
+        if isinstance(observations, dict):
+            return {key: value[env_idx] for key, value in observations.items()}
+        return observations[env_idx]
+
+    def _frame(self, env_idx, offset):
+        """The observation ``offset`` steps back for one env, or zeros when the
+        episode is not that old yet."""
+        history = self.history[env_idx]
+        if offset < len(history):
+            return history[-1 - offset]
+        latest = history[-1]
+        if isinstance(latest, dict):
+            return {key: np.zeros_like(value) for key, value in latest.items()}
+        return np.zeros_like(latest)
+
+    def _stacked(self, env_idx):
+        """One env's stacked observation: the frames at the growth-rate offsets,
+        oldest first, concatenated along each channel's stack axis."""
+        latest = self.history[env_idx][-1]
+        frames = [self._frame(env_idx, offset) for offset in reversed(self.offsets)]
+        if isinstance(latest, dict):
+            return {key: np.concatenate([frame[key] for frame in frames],
+                                        axis=_stack_axis(self.base_space.spaces[key]))
+                    for key in latest}
+        return np.concatenate(frames, axis=_stack_axis(self.base_space))
+
+    def _batched(self, per_env):
+        frames = list(per_env)
+        if isinstance(frames[0], dict):
+            return {key: np.stack([frame[key] for frame in frames])
+                    for key in frames[0]}
+        return np.stack(frames)
+
+    def reset(self):
+        observations = self.venv.reset()
+        for env_idx, history in enumerate(self.history):
+            history.clear()
+            history.append(self._single(observations, env_idx))
+        return self._batched(self._stacked(i) for i in range(self.num_envs))
+
+    def step_wait(self):
+        observations, rewards, dones, infos = self.venv.step_wait()
+        for env_idx in range(self.num_envs):
+            if dones[env_idx]:
+                # the observation of a finished episode is the first frame of
+                # the next one: its history starts over, and the offsets that
+                # reach past it read as zeros
+                self.history[env_idx].clear()
+            self.history[env_idx].append(self._single(observations, env_idx))
+        return (self._batched(self._stacked(i) for i in range(self.num_envs)),
+                rewards, dones, infos)
 
 
 def stacked_space(space, frames: int):
@@ -356,19 +454,18 @@ def stack_window(steps: list[dict], index: int, frames: int, space) -> dict:
     ``space``: the unstacked observation space they are observed through).
 
     The recorded episodes stay single-frame and the window is built per step,
-    exactly as SB3 stacks it online (``VecFrameStack``): along each channel's
-    stack axis, oldest frame first, and zero-padded at the start of an episode,
-    where there is no history yet.
+    exactly as the online stack does it (see :func:`frame_stack`): the steps at
+    the growth-rate offsets, concatenated along each channel's stack axis,
+    oldest frame first, and zero where the episode has no history yet.
     """
-    window = steps[max(0, index - frames + 1): index + 1]
-    stacked = dict(window[-1])
-    pad = frames - len(window)
+    stacked = dict(steps[index])
     for key, channel in space.spaces.items():
         if key not in stacked:
             continue
-        blocks = [np.asarray(step[key]) for step in window]
-        if pad:
-            blocks = [np.zeros_like(blocks[0])] * pad + blocks
+        latest = np.asarray(stacked[key])
+        blocks = [np.asarray(steps[index - offset][key])
+                  if index - offset >= 0 else np.zeros_like(latest)
+                  for offset in reversed(frame_offsets(frames))]
         stacked[key] = np.concatenate(blocks, axis=_stack_axis(channel))
     return stacked
 

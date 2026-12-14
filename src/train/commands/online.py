@@ -4,8 +4,9 @@ The observation is the env's float channels plus the LiDAR BEV image and the
 route channels (attack/turn/speed, via RouteObsWrapper - the default);
 ``--beams`` swaps the BEV image for 20 derived ultrasonic beams;
 ``--no-route-obs`` drops
-the route channels, and ``--frames N`` gives the policy
-the last N frames of every channel (SB3's VecFrameStack, at the vec-env layer).
+the route channels, and ``--frames N`` gives the policy N frames of every
+channel, sampled at the growth-rate offsets back from the current step (0, 1,
+2, 3, 5, 8 ...) rather than the last N consecutive steps, at the vec-env layer.
 ``--distance-cap-kmh`` limits the route-progress reward to the metres a step
 covers at that speed (default 50 kph), so speeding past it earns nothing extra.
 
