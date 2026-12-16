@@ -6,7 +6,9 @@ embedded). This tool operates on that directory:
 
 - **collect-replays** copies the game's native ``.rpl`` replays (which live in
   the game's user-data folder, separate from the dataset) into the dataset so
-  it is self-contained.
+  it is self-contained. ``--dest`` puts them somewhere else, e.g. a single
+  ``data/replays`` shared by every dataset; replays are looked for in the
+  dataset's own ``replays/`` folder, then that sibling folder, then the game's.
 - **truncate-damage** cuts each episode at its first damage step (optionally a
   few steps before it, ``--margin``), so a crash doesn't pollute the clean
   driving that came before it.
@@ -38,8 +40,9 @@ embedded). This tool operates on that directory:
   ``.rpl`` replay: the replay drives the car in real time, no menu navigation,
   and the command exits (closing the game) when the replay ends.
 - **list** prints per-episode stats: length, total damage, the spawn waypoint
-  name, and the paths of the episode file and its ``.rpl`` replay, sorted from
-  highest to lowest reward per step. ``--min-seconds`` (one or more values)
+  name, and the paths of the episode file and its ``.rpl`` replay (flagged as
+  missing when the file is not on disk), sorted from highest to lowest reward
+  per step. ``--min-seconds`` (one or more values)
   lists only the episodes at least that long; with several values it lists
   the episodes above each threshold in turn.
 - **synthetic** reads the newest TensorBoard run's spawn observations
@@ -62,6 +65,9 @@ Run it from ``src/`` (so the ``data`` package is importable)::
 
     # pull this dataset's replays out of the game folder
     python -m data.curate collect-replays --data data
+
+    # ...or into one folder shared by every dataset under data/
+    python -m data.curate collect-replays --data data/human --dest data/replays
 
     # preview the damage cleanup, then run it for real
     python -m data.curate truncate-damage --data data --dry-run
@@ -235,27 +241,56 @@ def _episode_replay(path):
         return str(d["replay"].item()) if "replay" in d.files else ""
 
 
+def _replay_candidates(data_dir, replay):
+    """Where an episode's recorded ``.rpl`` can live: the dataset's own
+    ``replays/`` folder, the ``replays/`` folder beside the dataset (one shared
+    store, e.g. ``data/replays``), then the game's replays folder.
+
+    ``collect-replays`` writes into one of the first two, so a dataset can keep
+    its replays next to it instead of inside the episode files' own folder.
+    """
+    if not replay:
+        return []
+    return [data_dir / "replays" / Path(replay).name,
+            data_dir.parent / "replays" / Path(replay).name,
+            game_save_dir() / replay]
+
+
+def _find_replay(data_dir, replay):
+    """The episode's ``.rpl`` on disk, or None when it is nowhere to be found."""
+    for path in _replay_candidates(data_dir, replay):
+        if path.is_file():
+            return path
+    return None
+
+
 # -- subcommands -------------------------------------------------------------
 def cmd_collect_replays(args):
     data_dir = resolve_dataset(args.data)
     game_folder = Path(args.game_folder).expanduser()
-    dest = data_dir / "replays"
-    dest.mkdir(parents=True, exist_ok=True)
+    dest = Path(args.dest).expanduser() if args.dest else data_dir / "replays"
     if not game_folder.is_dir():
         print(f"[curate] game folder not found: {game_folder} (pass --game-folder)")
         return
-    copied = missing = 0
+    dest.mkdir(parents=True, exist_ok=True)
+    copied = already = missing = 0
     for path in _episode_files(data_dir):
         replay = _episode_replay(path)
         if not replay:
+            print(f"[curate] {path.name}: no replay recorded")
+            missing += 1
             continue
-        src = game_folder / replay
-        if src.exists():
-            shutil.copy2(src, dest / src.name)
+        target = dest / Path(replay).name
+        if target.is_file():
+            already += 1
+        elif (game_folder / replay).is_file():
+            shutil.copy2(game_folder / replay, target)
             copied += 1
         else:
+            print(f"[curate] {path.name}: {replay} not in {game_folder}")
             missing += 1
-    print(f"[curate] copied {copied} replays -> {dest} ({missing} missing)")
+    print(f"[curate] copied {copied} replay(s) -> {dest} "
+          f"({already} already there, {missing} missing)")
 
 
 def _truncate_route(ep, sl):
@@ -599,13 +634,19 @@ def cmd_list(args):
             meta = ep["meta"]
             spawn = str(np.asarray(meta["spawn"]).item()) if "spawn" in meta else ""
             replay = str(np.asarray(meta["replay"]).item()) if "replay" in meta else ""
+            found = _find_replay(data_dir, replay)
             print(f"[{path.stem.split('_')[1]}] {path.name}")
             print(f"    length: {T} steps ({T / FPS:.1f} s)")
             print(f"    reward: {reward:.3f}")
             print(f"    damage: {damage:.3f}")
             print(f"    spawn:  {spawn or '-'}")
             print(f"    npz:    {path}")
-            print(f"    rpl:    {replay or '-'}")
+            if found:
+                print(f"    rpl:    {found}")
+            elif replay:
+                print(f"    rpl:    {replay} (not on disk)")
+            else:
+                print("    rpl:    -")
 
 
 def cmd_video(args):
@@ -1043,7 +1084,8 @@ def _render_video(ep, out_path, fps, width, workers=None):
 # -- cli ---------------------------------------------------------------------
 def _resolve_play_replay(args):
     """The .rpl to play: --replay directly, or the dataset episode's recorded
-    replay (resolved from the dataset's replays/ folder, then the game's)."""
+    replay (resolved from the dataset's replays/ folder, the shared replays/ folder
+    beside it, then the game's)."""
     if args.replay:
         path = Path(args.replay).expanduser()
         if not path.is_file():
@@ -1056,12 +1098,11 @@ def _resolve_play_replay(args):
     replay = _episode_replay(ep)
     if not replay:
         raise SystemExit(f"[curate] {ep.name} has no recorded replay")
-    src = data_dir / "replays" / Path(replay).name
-    if not src.is_file():
-        src = game_save_dir() / replay
-    if not src.is_file():
+    src = _find_replay(data_dir, replay)
+    if src is None:
         raise SystemExit(f"[curate] replay {replay!r} not found (looked in "
-                         f"{data_dir / 'replays'} and {game_save_dir()})")
+                         f"{data_dir / 'replays'}, "
+                         f"{data_dir.parent / 'replays'} and {game_save_dir()})")
     return src
 
 
@@ -1111,6 +1152,9 @@ def main(argv=None) -> None:
     add_data(p)
     p.add_argument("--game-folder", default=str(DEFAULT_GAME_FOLDER),
                    help="the game's user-data 'current' folder (contains replays/)")
+    p.add_argument("--dest", default=None,
+                   help="where to write the replays (default: <dataset>/replays; "
+                        "pass e.g. data/replays to keep one store for all datasets)")
     p.set_defaults(func=cmd_collect_replays)
 
     p = sub.add_parser("truncate-damage",

@@ -98,7 +98,7 @@ from beamng_tech_env.wrappers import (
 )
 
 from data.collector import DEFAULT_STEERING_LAG, TrajectoryCollector, _route_payload, _stack_poses
-from data.curate import _load_episode
+from data.curate import _find_replay, _load_episode
 from data.dataset import episode_paths
 
 ENV_ID = "beamng_tech_env/BeamNGReplay-v0.39"
@@ -113,7 +113,8 @@ def _dataset_pairs(data_dir: Path) -> list:
 
     Each ``episode_*.npz`` stores the game-relative path of the ``.rpl`` that
     recorded it (``meta["replay"]``); each is resolved against the dataset's
-    ``replays/`` subfolder first, then the game's replays folder. Episodes
+    ``replays/`` subfolder, the shared ``replays/`` folder beside the dataset,
+    then the game's replays folder. Episodes
     without a usable ``.rpl`` are skipped with a note."""
     pairs = []
     for path in episode_paths(data_dir):
@@ -122,10 +123,8 @@ def _dataset_pairs(data_dir: Path) -> list:
         if not replay:
             print(f"[regenerate] {path.name}: no replay recorded; skipping")
             continue
-        src = data_dir / "replays" / Path(replay).name
-        if not src.is_file():
-            src = game_save_dir() / replay
-        if not src.is_file():
+        src = _find_replay(data_dir, replay)
+        if src is None:
             print(f"[regenerate] {path.name}: replay {replay!r} not found; skipping")
             continue
         pairs.append((path, src))

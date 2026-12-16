@@ -1024,6 +1024,68 @@ def test_find_pairs_from_dataset(tmp_path, monkeypatch, capsys):
     assert _find_pairs(folder) == [(None, f0)]
 
 
+def test_find_replay_prefers_the_dataset_then_the_shared_folder(tmp_path, monkeypatch):
+    """An episode's replay is looked for in its dataset's own replays/ folder,
+    then in the replays/ folder beside the datasets, then in the game's."""
+    from data.curate import _find_replay
+
+    game = tmp_path / "game"
+    (game / "replays").mkdir(parents=True)
+    monkeypatch.setenv("BNG_SAVE_DIR", str(game))
+    data = tmp_path / "human"
+    data.mkdir()
+    shared = tmp_path / "replays"
+    shared.mkdir()
+    (game / "replays" / "a.rpl").write_bytes(b"game")
+
+    # nothing local: the game's copy is found
+    assert _find_replay(data, "replays/a.rpl") == game / "replays" / "a.rpl"
+    # the shared store beside the datasets is the next place tried
+    (shared / "a.rpl").write_bytes(b"shared")
+    assert _find_replay(data, "replays/a.rpl") == shared / "a.rpl"
+    # ...and a copy inside the dataset itself wins over it
+    (data / "replays").mkdir()
+    (data / "replays" / "a.rpl").write_bytes(b"own")
+    assert _find_replay(data, "replays/a.rpl") == data / "replays" / "a.rpl"
+    assert _find_replay(data, "") is None
+
+
+def test_collect_replays_writes_to_a_shared_folder(tmp_path, monkeypatch, capsys):
+    """collect-replays copies each episode's .rpl out of the game folder, into
+    --dest when given, and says which ones it could not find."""
+    import argparse
+
+    from data.curate import cmd_collect_replays
+
+    game = tmp_path / "game"
+    (game / "replays").mkdir(parents=True)
+    monkeypatch.setenv("BNG_SAVE_DIR", str(game))
+    data = tmp_path / "human"
+    data.mkdir()
+    (game / "replays" / "a.rpl").write_bytes(b"game-a")
+    (game / "replays" / "b.rpl").write_bytes(b"game-b")
+    for i, rep in enumerate(["replays/a.rpl", "replays/b.rpl", "replays/gone.rpl"]):
+        np.savez_compressed(data / f"episode_{i:06d}.npz", replay=np.array(rep))
+
+    shared = tmp_path / "replays"
+    cmd_collect_replays(argparse.Namespace(data=str(data),
+                                          game_folder=str(game),
+                                          dest=str(shared)))
+    assert (shared / "a.rpl").read_bytes() == b"game-a"
+    assert (shared / "b.rpl").read_bytes() == b"game-b"
+    assert not (data / "replays").exists()
+    out = capsys.readouterr().out
+    assert "copied 2 replay(s)" in out and "gone.rpl not in" in out
+
+    # running it again is a no-op: the already-collected replays are counted
+    capsys.readouterr()
+    cmd_collect_replays(argparse.Namespace(data=str(data),
+                                          game_folder=str(game),
+                                          dest=str(shared)))
+    again = capsys.readouterr().out
+    assert "copied 0 replay(s)" in again and "2 already there" in again
+
+
 def test_compute_reward():
     from beamng_tech_env.core.constants import (
         DRIFT_REWARD_MAX,

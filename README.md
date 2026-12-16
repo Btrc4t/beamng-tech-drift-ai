@@ -334,6 +334,12 @@ uv run python -m data.curate delete-short \
 # copy this dataset's .rpl replays out of the game folder
 uv run python -m data.curate collect-replays --data data
 
+# ...or into one replays/ folder shared by every dataset under data/
+uv run python -m data.curate collect-replays --data data/human --dest data/replays
+
+# list episodes with the path of the replay each one recorded
+uv run python -m data.curate list --data data/human
+
 # split into train/ and validation/ (the Hugging Face Hub layout; the
 # assignment is a deterministic hash of the episode name + seed, so
 # re-running is a no-op and new episodes don't reshuffle the splits)
