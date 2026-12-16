@@ -453,7 +453,8 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         prev_progress = on_route
         prev_attack = attack
         # how far this pose sits from the route's centerline: the reward fades to
-        # 0 across CENTERLINE_CORRIDOR metres of it (see reward.corridor_factor)
+        # 0 across CENTERLINE_CORRIDOR metres of it, and the drift term across the
+        # narrower DRIFT_CORRIDOR (see reward.corridor_factor)
         centerline_dist = (float("nan") if route is None
                            else route.centerline_distance(state["pos"]))
         # the speed the route asks for at this pose, read off the same rebuilt
