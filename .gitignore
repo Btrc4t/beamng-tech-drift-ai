@@ -14,6 +14,7 @@ data/regen-new/
 data/regen-smoke*/
 data/regen/
 data/crash_bev/
+data/fold-flagged/
 data/human-backup/
 
 # uv-managed virtualenv and wheel artifacts left in the repo root
