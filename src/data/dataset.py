@@ -184,7 +184,8 @@ class TrajectoryDataset(torch.utils.data.Dataset):
             # geometry from the episode instead of the recorded pixels
             geo = {k: data[k] for k in ("bev_pos", "bev_fwd", "bev_left",
                                         "route_centerline", "route_waypoints",
-                                        "route_gate_s") if k in data.files}
+                                        "route_gate_s",
+                                        "route_half_widths") if k in data.files}
             return {
                 "obs": obs,
                 "geo": geo,

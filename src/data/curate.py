@@ -162,6 +162,8 @@ def _load_episode(path):
                           if "route_waypoints" in d.files else None),
             "gate_s": (d["route_gate_s"]
                        if "route_gate_s" in d.files else None),
+            "half_widths": (d["route_half_widths"]
+                            if "route_half_widths" in d.files else None),
             "bev_pos": d["bev_pos"] if "bev_pos" in d.files else None,
             "bev_fwd": d["bev_fwd"] if "bev_fwd" in d.files else None,
             "bev_left": d["bev_left"] if "bev_left" in d.files else None,
@@ -192,7 +194,8 @@ def _route_arrays(ep):
     route = ep.get("route") or {}
     return _route_payload({
         "route_geometry": {k: route.get(k)
-                           for k in ("centerline", "waypoints", "gate_s")},
+                           for k in ("centerline", "waypoints", "gate_s",
+                                    "half_widths")},
         "bev_pos": route.get("bev_pos"),
         "bev_fwd": route.get("bev_fwd"),
         "bev_left": route.get("bev_left"),
@@ -413,7 +416,7 @@ def _first_step_off_route(ep):
     if centerline is None or centerline.shape[0] < 2 or poses is None:
         return None
     route = Route.from_geometry(None, centerline, geo.get("waypoints"),
-                                geo.get("gate_s"))
+                                geo.get("gate_s"), geo.get("half_widths"))
     # the search is anchored on the previous step's progress, so a route that
     # passes close to a part of itself further along does not put the car on
     # that part (see Route.progress_on_route's near_s)

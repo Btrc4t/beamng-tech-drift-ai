@@ -1635,12 +1635,22 @@ def test_regen_offline_carries_the_recorded_route():
         "centerline": centerline,
         "waypoints": centerline[gates],
         "gate_s": cum[gates],
+        "half_widths": np.full(len(centerline), 3.0, np.float32),
     }
     route = _route_from_geometry(geometry)
     assert route is not None
     assert route.length == pytest.approx(length, abs=1e-6)
     assert np.allclose(route.waypoints, geometry["waypoints"])
     assert np.allclose(route.gate_s, geometry["gate_s"])
+    # the recorded road widths give the route a road surface: the driving down
+    # the line is on it, a car 5 m to the side of it is not (the line runs along
+    # -Y, so sideways is X)
+    surface = route.road_surface()
+    assert surface.num_cells > 0
+    middle = centerline[len(centerline) // 2]
+    assert route.on_road(middle) is True
+    assert route.on_road(middle + np.array([2.5, 0.0, 0.0])) is True
+    assert route.on_road(middle + np.array([5.0, 0.0, 0.0])) is False
     # the recorded route matches the driving, which is the guarantee the live
     # pass enforces before it stores a route at all
     assert polyline_distances(route.centerline, rpl.pos).max() <= ROUTE_DIVERGENCE_MAX
@@ -1665,6 +1675,8 @@ def test_regen_offline_carries_the_recorded_route():
     assert np.allclose(out["route_geometry"]["centerline"], centerline)
     assert np.allclose(out["route_geometry"]["waypoints"], geometry["waypoints"])
     assert np.allclose(out["route_geometry"]["gate_s"], geometry["gate_s"])
+    assert np.allclose(out["route_geometry"]["half_widths"],
+                       geometry["half_widths"])
     # the route progress walks the route, ending at its far end (the last step
     # sits a little short of the recording's last pose)
     assert out["route_progress"].shape == (T,)

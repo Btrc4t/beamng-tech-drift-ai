@@ -151,13 +151,14 @@ def _route_geometry(env, info=None):
 def _route_payload(episode):
     """The route geometry + pose arrays for an episode's npz payload: the
     world-coordinate route geometry (``route_centerline`` / ``route_waypoints``
-    / ``route_gate_s``, omitted when the env has no route) and the per-step BEV
-    pose / route progress (``bev_pos`` / ``bev_fwd`` / ``bev_left`` /
-    ``route_progress``), recorded for the offline video's route render."""
+    / ``route_gate_s`` / ``route_half_widths``, omitted when the env has no
+    route) and the per-step BEV pose / route progress (``bev_pos`` / ``bev_fwd``
+    / ``bev_left`` / ``route_progress``), recorded for the offline video's route
+    render."""
     payload = {}
     geometry = episode.get("route_geometry")
     if geometry:
-        for key in ("centerline", "waypoints", "gate_s"):
+        for key in ("centerline", "waypoints", "gate_s", "half_widths"):
             if geometry.get(key) is not None:
                 payload[f"route_{key}"] = np.asarray(
                     geometry[key], np.float32)
