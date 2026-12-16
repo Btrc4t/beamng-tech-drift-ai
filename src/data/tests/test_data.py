@@ -1060,12 +1060,14 @@ def test_compute_reward():
     assert comps["drift_reward"] == min(DRIFT_REWARD_MAX, 50.0 * DRIFT_REWARD_PCT)
     assert total == comps["distance_reward"] + comps["drift_reward"]
 
-    # damage is penalized in the total (capped at -1.0)
+    # any damage suppresses the rest of the step: the hit is the whole reward
     total, comps = compute_reward(0.5, 50.0, 200.0, 0.5)
     assert comps["dmg_delta"] == 200.0
     assert comps["dmg_reward"] == -1.0
-    assert total == (min(DRIFT_REWARD_MAX, 50.0 * DRIFT_REWARD_PCT)
-                     + WAYPOINT_RATE * 0.5 - 1.0)
+    assert comps["damage_suppressed"] is True
+    assert comps["drift_reward"] == 0.0
+    assert comps["distance_reward"] == 0.0
+    assert total == -1.0
 
     # damage is never a bonus: the game repairs damage (or the sensor resets),
     # and that drop pays nothing
@@ -1206,9 +1208,10 @@ def test_compute_reward_multipliers():
     assert comps["reward_mult"] == OFFROAD_REWARD_MULT
     assert total == base * OFFROAD_REWARD_MULT
 
-    # the damage penalty is part of the total, so the multiplier scales it
+    # a damaged step has only the penalty left, and the multiplier scales it
     total, comps = compute_reward(0.5, 50.0, 100.0, 0.5, offroad=True)
-    assert total == pytest.approx((base - 0.5) * OFFROAD_REWARD_MULT)
+    assert comps["damage_suppressed"] is True
+    assert total == pytest.approx(-0.5 * OFFROAD_REWARD_MULT)
 
     # scaled down far enough, the total falls inside the deadband and is 0
     total, comps = compute_reward(0.5, 0.016, 0.0, 0.0, offroad=True)
@@ -1268,9 +1271,9 @@ def test_compute_reward_reversing():
     assert comps["attack_delta"] == -ALIGN_REWARD_MAX_DELTA
     assert total == pytest.approx(-ALIGN_REWARD_RATE * ALIGN_REWARD_MAX_DELTA)
 
-    # the damage penalty still applies while reversing
+    # damage suppresses the alignment gain as well, reversing or not
     total, _ = compute_reward(1.0, 0.0, 200.0, 1.0, reversing=True, attack_delta=20.0)
-    assert total == pytest.approx(ALIGN_REWARD_RATE * 20.0 - 1.0)
+    assert total == pytest.approx(-1.0)
 
     # off-road still scales the reversing reward
     total, comps = compute_reward(1.0, 0.0, 0.0, 1.0, offroad=True, reversing=True,
@@ -1305,10 +1308,17 @@ def test_compute_reward_deadband():
     assert total == pytest.approx(WAYPOINT_RATE * 0.01)
 
     # components that nearly cancel leave a deadband total
-    total, comps = compute_reward(1.0, 0.1604, 8.0, 0.0)
+    total, comps = compute_reward(1.0, 0.1604, 0.0, -0.0535)
     assert total == 0.0
     assert comps["drift_reward"] == pytest.approx(0.0401)
+    assert comps["distance_reward"] == pytest.approx(-0.040125)
+    # a damaged step is not a near-cancellation: the other terms are gone, so
+    # the penalty stands on its own
+    total, comps = compute_reward(1.0, 0.1604, 8.0, 0.0)
+    assert comps["damage_suppressed"] is True
+    assert comps["drift_reward"] == 0.0
     assert comps["dmg_reward"] == pytest.approx(-0.04)
+    assert total == pytest.approx(-0.04)
 
 
 def test_compute_reward_no_route():
