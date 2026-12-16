@@ -95,10 +95,10 @@ Run all commands from the repo root (`drift-ai/`) after loading `env-drift-tools
 subcommand per mode. Every subcommand runs on the GPU when torch can see one;
 `--device cpu` forces the CPU and `--device cuda:1` picks a specific card. For
 online TD3 the replay buffer lives on that device too, so a big
-`--buffer-size` or `--frames N` can outgrow the GPU's memory. `--frames N` stacks
-the frames at the growth-rate offsets back from the current step (0, 1, 2, 3, 5,
-8, ...) instead of the last N consecutive steps, so the same count reaches
-further into the recent history.
+`--buffer-size` or `--frames N` can outgrow the GPU's memory. `--frames N` spaces
+the frames by the growth rate instead of taking the last N consecutive steps -
+the current one and the ones 1, 3, 6, 11, 19, ... back - so the same count
+reaches further into the recent history.
 
 - `online`  
 Runs PPO or TD3 against the live game; it resumes automatically from the newest checkpoint under `models/PPO/` or

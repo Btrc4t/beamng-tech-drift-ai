@@ -4,8 +4,9 @@ the frame count read back off a saved model's observation space.
 The point of these tests is that all three sides agree on the convention: each
 channel grows along its stack axis (an image on the channel axis, anything else
 on its last axis), oldest frame first, and a fresh stack is zero-padded. The
-frames are the steps at the growth-rate (Fibonacci) offsets - 0, 1, 2, 3, 5, 8 -
-so a stack of N frames reaches further back than N consecutive steps.
+frames are spaced by the growth rate (Fibonacci) rather than taken consecutively:
+0, 1, 3, 6, 11, 19 back, so a stack of N frames reaches much further back than
+N consecutive steps.
 """
 import gymnasium as gym
 import numpy as np
@@ -99,10 +100,10 @@ def test_stacking_orders_oldest_first_and_zero_pads_the_start():
     obs, _, _, _ = venv.step(np.zeros((1, 3), np.float32))
     assert [int(p[0, 0]) for p in obs["bev"][0]] == [0, 1, 2]
     obs, _, _, _ = venv.step(np.zeros((1, 3), np.float32))
-    assert [int(p[0, 0]) for p in obs["bev"][0]] == [1, 2, 3]
+    assert [int(p[0, 0]) for p in obs["bev"][0]] == [0, 2, 3]
     # the vector channels concatenate the same way: one block per frame
-    np.testing.assert_allclose(obs["rpm"][0], [0.1, 0.2, 0.3])
-    np.testing.assert_allclose(obs["speed"][0], [t / 10.0 for t in range(1, 4)])
+    np.testing.assert_allclose(obs["rpm"][0], [0.0, 0.2, 0.3])
+    np.testing.assert_allclose(obs["speed"][0], [0.0, 0.2, 0.3])
 
 
 def test_offline_window_matches_the_online_stack():
@@ -140,13 +141,13 @@ def test_window_grows_each_channel_on_its_stack_axis():
 
 
 def test_the_frames_are_the_growth_rate_offsets():
-    """The frame offsets are the Fibonacci steps: current, 1 back, 2 back, 3,
-    5, 8 - so six frames cover nine steps instead of six."""
+    """The spacing between frames is Fibonacci, so the offsets are its running
+    sums: current, 1 back, 3, 6, 11, 19 - six frames cover twenty steps."""
     assert frame_offsets(1) == (0,)
     assert frame_offsets(2) == (0, 1)
-    assert frame_offsets(4) == (0, 1, 2, 3)
-    assert frame_offsets(6) == (0, 1, 2, 3, 5, 8)
-    assert frame_offsets(9) == (0, 1, 2, 3, 5, 8, 13, 21, 34)
+    assert frame_offsets(4) == (0, 1, 3, 6)
+    assert frame_offsets(6) == (0, 1, 3, 6, 11, 19)
+    assert frame_offsets(9) == (0, 1, 3, 6, 11, 19, 32, 53, 87)
     with pytest.raises(ValueError):
         frame_offsets(0)
 
@@ -157,11 +158,11 @@ def test_a_deep_stack_reads_the_history_at_those_offsets():
     frames = 6
     stack = _stacked(list(range(9)), frames)  # nine steps of one fresh episode
     np.testing.assert_allclose(stack[0]["rpm"], [0.0] * (frames - 1) + [0.1])
-    # at step 9 the frames are the steps 1, 4, 6, 7, 8 and 9 (offsets 8, 5, 3,
-    # 2, 1, 0), oldest first
-    np.testing.assert_allclose(stack[-1]["rpm"], [0.1, 0.4, 0.6, 0.7, 0.8, 0.9])
+    # at step 9 the frames are the steps 3, 6, 8 and 9 (offsets 6, 3, 1, 0) and
+    # two zeros where 11 and 19 back fall before the episode, oldest first
+    np.testing.assert_allclose(stack[-1]["rpm"], [0.0, 0.0, 0.3, 0.6, 0.8, 0.9])
     np.testing.assert_allclose([int(p[0, 0]) for p in stack[-1]["bev"]],
-                               [1, 4, 6, 7, 8, 9])
+                               [0, 0, 3, 6, 8, 9])
 
 
 def test_the_terminal_observation_is_stacked_too():
@@ -180,9 +181,9 @@ def test_the_terminal_observation_is_stacked_too():
     assert stack.observation_space.contains(terminal)
     for key, space in stack.observation_space.spaces.items():
         assert terminal[key].shape == space.shape, key
-    # the frames are the finished episode's last steps, oldest first
-    np.testing.assert_allclose(terminal["rpm"], [0.2, 0.3, 0.4])
-    assert [int(p[0, 0]) for p in terminal["bev"]] == [2, 3, 4]
+    # the frames are the finished episode's steps 1, 3 and 4, oldest first
+    np.testing.assert_allclose(terminal["rpm"], [0.1, 0.3, 0.4])
+    assert [int(p[0, 0]) for p in terminal["bev"]] == [1, 3, 4]
     # the observation handed back is already the next episode's first frame
     np.testing.assert_allclose(obs["rpm"][0], [0.0, 0.0, 0.1])
 

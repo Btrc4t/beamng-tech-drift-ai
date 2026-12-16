@@ -437,19 +437,25 @@ def bev_policy_kwargs(space) -> dict:
 def frame_offsets(frames: int) -> tuple[int, ...]:
     """How far back in time each of the ``frames`` stacked frames sits.
 
-    The history is sampled at the growth-rate (Fibonacci) offsets instead of
-    the last ``frames`` consecutive steps: the current step, one back, two
-    back, three back, five, eight, thirteen ... The same frame count then spans
-    a much longer stretch of the episode, with the fine detail right where the
-    car is and the coarse context further behind it. The offsets are ascending,
-    so the current step comes first.
+    The spacing between consecutive frames is the growth rate (Fibonacci), not
+    the offset itself: one frame back, then two more, then three more, five
+    more, eight more ... so the offsets are the running sums - the current step,
+    one back, three back, six, eleven, nineteen, thirty-two ... The same frame
+    count then spans a much longer stretch of the episode, with the fine detail
+    right where the car is and the coarse context further behind it. The offsets
+    are ascending, so the current step comes first.
     """
     if frames < 1:
         raise ValueError(f"frames must be at least 1, got {frames}")
-    offsets = [0, 1, 2]
-    while len(offsets) < frames:
-        offsets.append(offsets[-1] + offsets[-2])
-    return tuple(offsets[:frames])
+    gaps = [0, 1, 2]
+    while len(gaps) < frames:
+        gaps.append(gaps[-1] + gaps[-2])
+    offsets = []
+    running = 0
+    for gap in gaps[:frames]:
+        running += gap
+        offsets.append(running)
+    return tuple(offsets)
 
 
 def frame_stack(venv, frames: int):
@@ -473,10 +479,10 @@ class GrowthFrameStack(VecEnvWrapper):
 
     Like SB3's ``VecFrameStack`` (image channels stacked on their channel axis,
     everything else on the last axis, oldest frame first, zero padding before
-    the start of an episode) but the frames are the steps at the Fibonacci
-    offsets 0, 1, 2, 3, 5, 8 ... rather than the last ``frames`` consecutive
-    steps: ``--frames 6`` sees the current step and the ones 1, 2, 3, 5 and 8
-    back, which covers 9 seconds of driving at 20 Hz instead of 6.
+    the start of an episode) but the frames are spaced by the growth rate rather
+    than taken as the last ``frames`` consecutive steps: ``--frames 6`` sees the
+    current step and the ones 1, 3, 6, 11 and 19 back, reaching 0.95 s into the
+    episode at 20 Hz instead of the 0.25 s six consecutive frames reach.
     """
 
     def __init__(self, venv, frames: int):

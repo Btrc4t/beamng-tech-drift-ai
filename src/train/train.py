@@ -31,8 +31,8 @@ the speed the route asks for at this pose; the default). ``--beams``
 observes the 20 derived ultrasonic beams instead of the BEV image - a policy
 reads one or the other, never both, since the beams come from the image.
 ``--no-route-obs`` (online) drops the route channels, and ``--frames N`` adds
-frame history: every channel carries N frames, taken at the growth-rate offsets
-0, 1, 2, 3, 5, 8 ... back from the current step rather than the last N
+frame history: every channel carries N frames, spaced by the growth rate (0, 1,
+3, 6, 11, 19 ... steps back) rather than the last N
 consecutive steps, so the same count covers a longer stretch of driving (the
 layout is SB3's stacking, saved in the model, so ``drive`` picks it up by
 itself). ``--half-bev`` cuts the BEV image to its forward half - the top rows,
@@ -213,9 +213,9 @@ def main() -> None:
                    help="don't add the route channels (attack/turn/speed) to "
                         "the observation (they are on by default)")
     p.add_argument("--frames", type=int, default=1,
-                   help="observe N frames of every channel, taken at the "
-                        "growth-rate offsets back from the current step (0, 1, "
-                        "2, 3, 5, 8, ...) instead of the last N consecutive "
+                   help="observe N frames of every channel, spaced by the "
+                        "growth rate back from the current step (0, 1, "
+                        "3, 6, 11, 19, ...) instead of the last N consecutive "
                         "steps (the BEV gains one image channel per frame, the "
                         "vector channels grow along axis 0). 1 = no stacking "
                         "(default). The frame count is stored in the model, so "
@@ -293,8 +293,8 @@ def main() -> None:
                         "made when the buffer is built (default: the full BEV)")
     p.add_argument("--frames", type=int, default=1,
                    help="imitate with N frames of every channel as the "
-                        "observation, at the growth-rate offsets back from each "
-                        "step (0, 1, 2, 3, 5, 8, ...). The recorded episodes "
+                        "observation, spaced by the growth rate back from each "
+                        "step (0, 1, 3, 6, 11, 19, ...). The recorded episodes "
                         "stay single-frame; the window is built per step, "
                         "exactly as online training stacks it. 1 = no stacking")
     p.set_defaults(func=cmd_offline)
