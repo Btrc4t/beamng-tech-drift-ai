@@ -689,7 +689,9 @@ def _tb_spawn_obs(bev_event, scalars, space_obs):
         "steering":    np.array([val("episode_start/steering", d["steering"])], np.float32),
         "bev":         bev,
     }
-    for key, size in (("attack", 1), ("turn", 1), ("speed", 1)):
+    for key, size in (("attack", 1), ("turn", 1), ("speed", 1),
+                      ("target_speed", 1), ("centerline_dist", 1),
+                      ("on_road", 1)):
         if key not in space_obs.spaces:
             continue
         if size == 1:
@@ -852,21 +854,24 @@ def _gate_states(progress, gate_s):
 def _render_chunk(args):
     """Worker: render frames [start, end) of one episode into memory.
 
-    Runs in its own process. ``args`` is (start, end, data, width,
-    trace_vals, route) where ``data`` is the (obs, action, reward) tuple
-    (obs a dict of per-step arrays), ``trace_vals`` the per-step trace values
-    (debug._TRACE_SPECS order) and ``route`` the route render data (see
-    _render_video) or None: each chunk seeds its rolling window with the
-    samples before the chunk, so the video shows the same sliding trace the
-    live window does (no per-chunk reset). Each frame is rendered through
-    the live debug window's code path (beamng_tech_env.debug), so the video
-    and the window stay in sync. Returns ``(W, H, frames)`` where ``frames``
-    is a uint8 ``(n, H, W, 3)`` BGR array.
+    Runs in its own process. ``args`` is (start, end, data, width, trace_vals,
+    route, info) where ``data`` is the (obs, action, reward) tuple (obs a dict of
+    per-step arrays), ``trace_vals`` the per-step trace values
+    (debug._TRACE_SPECS order), ``route`` the route render data (see
+    _render_video) or None, and ``info`` the per-step info dicts the collector
+    recorded, whose reward_components carry the route context the panel shows.
+    Each chunk seeds its rolling window with the samples before the chunk, so the
+    video shows the same sliding trace the live window does (no per-chunk reset).
+    Each frame is rendered through the live debug window's code path
+    (beamng_tech_env.debug), so the video and the window stay in sync. Returns
+    ``(W, H, frames)`` where ``frames`` is a uint8 ``(n, H, W, 3)`` BGR array.
     """
-    start, end, data, width, trace_vals, route = args
+    start, end, data, width, trace_vals, route, info = args
     import cv2
     from beamng_tech_env import debug
     from beamng_tech_env.core.constants import (
+        CENTERLINE_CORRIDOR,
+        IDEAL_SPEED_MAX_KPH,
         ROUTE_ANGLE_MAX,
     )
 
@@ -880,6 +885,26 @@ def _render_chunk(args):
     # (degrees). Datasets without the channels render them blank.
     attack_arr = obs.get("attack")
     turn_arr = obs.get("turn")
+    # the target speed, the distance off the centerline and the on-road flag: the
+    # exact kph and metres the reward was scored with, taken from the step's
+    # reward components, with the recorded channels as the fallback for episodes
+    # whose info predates them
+    target_arr = obs.get("target_speed")
+    dist_arr = obs.get("centerline_dist")
+    onroad_arr = obs.get("on_road")
+
+    def _component(t, key):
+        comps = (info[t] if t < len(info) else {}).get("reward_components", {})
+        value = comps.get(key)
+        return (None if value is None or not np.isfinite(float(value))
+                else float(value))
+
+    def _channel(arr, t, scale):
+        if arr is None:
+            return None
+        value = float(np.asarray(arr[t]).reshape(-1)[0]) * scale
+        return value if np.isfinite(value) else None
+
     # the route geometry (world coords) + the per-step BEV pose, recorded for
     # the offline route render; None on datasets without a route / pose.
     centerline = (route or {}).get("centerline")
@@ -888,6 +913,19 @@ def _render_chunk(args):
     bev_fwd = (route or {}).get("bev_fwd")
     bev_left = (route or {}).get("bev_left")
     states = (route or {}).get("states")
+    # the road the recorded route runs on, for episodes whose observation never
+    # carried the on-road flag: the same surface test the live rig does, against
+    # the recorded per-step pose
+    surface = None
+    if onroad_arr is None and centerline is not None:
+        try:
+            from beamng_tech_env.core.roads import Route
+            surface = Route.from_geometry(
+                None, centerline, (route or {}).get("waypoints"),
+                (route or {}).get("gate_s"),
+                (route or {}).get("half_widths")).road_surface()
+        except Exception:
+            surface = None
     frames = np.empty((end - start, layout.height, layout.width, 3),
                       dtype=np.uint8)
     for i, t in enumerate(range(start, end)):
@@ -907,9 +945,31 @@ def _render_chunk(args):
                     and states is not None):
                 wp = {"points": _to_bev_grid(waypoints, pos_t, fwd_t, left_t),
                       "state": states[t]}
+        # the route context the panel shows: the exact kph and metres the reward
+        # was scored with, falling back on the recorded channels for episodes
+        # whose info predates them
+        target = _component(t, "ideal_speed_kph")
+        if target is None:
+            target = _channel(target_arr, t, IDEAL_SPEED_MAX_KPH)
+        dist = _component(t, "centerline_dist")
+        if dist is None:
+            dist = _channel(dist_arr, t, CENTERLINE_CORRIDOR)
+        if onroad_arr is not None:
+            on_road = bool(_channel(onroad_arr, t, 1.0))
+        elif (surface is not None and bev_pos is not None
+              and np.isfinite(bev_pos[t]).all()):
+            # an episode recorded before the flag existed: test its recorded pose
+            # against the road the recorded route runs on, exactly as the rig does
+            on_road = bool(surface.contains(bev_pos[t]))
+        else:
+            # neither the channel nor a route to test against: the reward's
+            # off-road penalty says the car was off the road, but its absence
+            # says nothing about whether the answer was unknown
+            on_road = False if _component(t, "offroad") else None
         payload = debug._payload_from(
             obs_t, action=action[t], reward=float(reward[t]), bev=None,
             centerline=cl, waypoints=wp,
+            centerline_dist=dist, on_road=on_road, ideal_speed=target,
             attack_angle=(float(attack_arr[t].reshape(-1)[0])
                           * ROUTE_ANGLE_MAX) if attack_arr is not None else None,
             turn_ahead=(float(turn_arr[t].reshape(-1)[0]) * ROUTE_ANGLE_MAX)
@@ -960,7 +1020,8 @@ def _render_video(ep, out_path, fps, width, workers=None):
         workers = min(os.cpu_count() or 1, 8)
     workers = max(1, min(workers, T))
     chunk = -(-T // workers)                    # ceil(T / workers)
-    chunk_args = [(i, min(i + chunk, T), data, width, trace_vals, route)
+    chunk_args = [(i, min(i + chunk, T), data, width, trace_vals, route,
+                   ep.get("info") or [])
                   for i in range(0, T, chunk)]
 
     if len(chunk_args) == 1:

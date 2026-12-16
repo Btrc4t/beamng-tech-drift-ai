@@ -1520,9 +1520,15 @@ def test_regen_offline_roundtrip():
     assert out["obs"]["attack"].shape == (T, 1)
     assert out["obs"]["turn"].shape == (T, 1)
     assert out["obs"]["speed"].shape == (T, 1)
+    assert out["obs"]["target_speed"].shape == (T, 1)
+    assert out["obs"]["centerline_dist"].shape == (T, 1)
+    assert out["obs"]["on_road"].shape == (T, 1)
     np.testing.assert_allclose(out["obs"]["attack"], 0.0)
     np.testing.assert_allclose(out["obs"]["turn"], 0.0)
     np.testing.assert_allclose(out["obs"]["speed"], 0.0)
+    np.testing.assert_allclose(out["obs"]["target_speed"], 0.0)
+    np.testing.assert_allclose(out["obs"]["centerline_dist"], 0.0)
+    np.testing.assert_allclose(out["obs"]["on_road"], 0.0)
     # the .rpl-derived channels are recomputed at the aligned time
     np.testing.assert_allclose(out["obs"]["airspeed"].reshape(-1),
                                v * 3.6 / AIRSPEED_MAX_KPH, atol=1e-2)
@@ -1611,6 +1617,8 @@ def test_regen_offline_carries_the_recorded_route():
     with no recorded route stays neutral."""
     from beamng_tech_env.core.constants import (
         AIRSPEED_MAX_KPH,
+        CENTERLINE_CORRIDOR,
+        IDEAL_SPEED_MAX_KPH,
         ROUTE_DIVERGENCE_MAX,
     )
     from beamng_tech_env.core.roads import polyline_distances
@@ -1690,6 +1698,26 @@ def test_regen_offline_carries_the_recorded_route():
     np.testing.assert_allclose(out["obs"]["turn"], 0.0, atol=1e-6)
     assert np.isfinite(out["obs"]["speed"]).all()
     assert (np.abs(out["obs"]["speed"]) > 0.0).all()
+    # the route's own context travels with them, step by step, and is the same
+    # numbers the reward is scored with: the target speed the line asks for, the
+    # distance off it and the on-road flag
+    for step, comp in enumerate(c["reward_components"] for c in out["info"]):
+        np.testing.assert_allclose(out["obs"]["target_speed"][step],
+                                   comp["ideal_speed_kph"] / IDEAL_SPEED_MAX_KPH,
+                                   atol=1e-6)
+        np.testing.assert_allclose(out["obs"]["centerline_dist"][step],
+                                   comp["centerline_dist"] / CENTERLINE_CORRIDOR,
+                                   atol=1e-6)
+        np.testing.assert_allclose(out["obs"]["on_road"][step],
+                                   0.0 if comp["offroad"] else 1.0)
+    # the driving is straight down the line, so the target is the ceiling and the
+    # distance off it is 0 for the whole episode. The flag reads off the road
+    # only for the first step: that pose sits at the very end of the ribbon the
+    # road surface is rasterized from, and a cell counts as road only when its
+    # centre is inside it
+    np.testing.assert_allclose(out["obs"]["target_speed"], 1.0, atol=1e-6)
+    np.testing.assert_allclose(out["obs"]["centerline_dist"], 0.0, atol=1e-6)
+    assert (out["obs"]["on_road"][1:] == 1.0).all()
     # the reward now has a route component (progress along the route)
     assert any(c["reward_components"]["wp_delta"] > 0.0 for c in out["info"][:10])
 

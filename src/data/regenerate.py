@@ -12,9 +12,10 @@ Two modes:
   network (a bare ``.rpl`` has no LiDAR returns, so there the road BEV is
   the LiDAR: road surface = road level, off-road = obstacle). The route is the
   one a live pass recorded with the episode (its centerline and gates, rebuilt
-  verbatim), so the route channels (attack/turn/speed) and the route-based part
-  of the reward are the real ones; an episode with no recorded route reads
-  neutral. The
+  verbatim), so the route channels (attack, turn, speed, the route's target
+  speed, the distance off the centerline and the on-road flag) and the
+  route-based part of the reward are the real ones; an episode with no recorded
+  route reads neutral. The
   episode's step grid (20 Hz) is kept; the ``.rpl`` is aligned to it first,
   since a curated episode may start part-way into its ``.rpl`` (the leading
   idle is truncated away). The game is used once, only to fetch the road
@@ -303,7 +304,10 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
 
     obs = {
         k: []
-        for k in ("rpm", "imu_acc", "imu_angvel", "drift_angle", "airspeed", "is_shifting", "gear", "steering", "attack", "turn", "speed")
+        for k in ("rpm", "imu_acc", "imu_angvel", "drift_angle", "airspeed",
+                  "is_shifting", "gear", "steering",
+                  "attack", "turn", "speed",
+                  "target_speed", "centerline_dist", "on_road")
     }
     ffb, bev = [], []
     action_hist, reward_hist, info_hist = [], [], []
@@ -352,6 +356,18 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         obs["airspeed"].append(min(AIRSPEED_MAX_KPH, drift["airSpeed"]) / AIRSPEED_MAX_KPH)
         obs["is_shifting"].append(1.0 if is_shifting else 0.0)
         obs["gear"].append((gear + 1.0) / (MAX_GEAR + 1.0))
+        # on-road determination (mirrors the live env): the car's position
+        # against the road the route runs on - its centerline widened to the
+        # road edges and rasterized - and the strict navigraph check when there
+        # is no route. Read before the route channels so the channels and the
+        # reward use the same answer for this step
+        if route is not None:
+            on_road = route.on_road(state["pos"])
+        else:
+            try:
+                on_road = navigraph.is_on_road(state["pos"])
+            except Exception:
+                on_road = None
         # the route channels at this step, from the rebuilt route evaluated at
         # the .rpl pose - the same math the live env uses (wrappers.route_channels)
         if route is None:
@@ -359,6 +375,8 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
             progress = float("nan")
             on_route = float("nan")
             attack = float("nan")
+            centerline_dist = float("nan")
+            ideal_speed = float("nan")
         else:
             # the strict progress: NaN when the perpendicular through the car
             # meets no part of the route, i.e. the car has left it (see reward).
@@ -369,11 +387,23 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
                 track_s = float(on_route)
             progress = float(route.progress(state["pos"]))
             attack = route.attack_angle(state["pos"], state["dir"], track_s)
+            # how far this pose sits from the route's centerline: the reward fades
+            # to 0 across CENTERLINE_CORRIDOR metres of it, and the drift term
+            # across the narrower DRIFT_CORRIDOR (see reward.corridor_factor)
+            centerline_dist = route.centerline_distance(state["pos"])
+            # the speed the route asks for at this pose (core.roads.Route.ideal_speed):
+            # the reward pays for matching it, so an offline episode has to be
+            # scored with the same ideal speed the car observed
+            ideal_speed = route.ideal_speed(state["pos"], drift["airSpeed"],
+                                           on_route)
             channels = route_channels(route, state["pos"], state["dir"], track_s,
-                                      airspeed=drift["airSpeed"])
-        obs["attack"].append(channels["attack"])
-        obs["turn"].append(channels["turn"])
-        obs["speed"].append(channels["speed"])
+                                      airspeed=drift["airSpeed"],
+                                      ideal_speed=ideal_speed,
+                                      centerline_dist=centerline_dist,
+                                      on_road=on_road)
+        for key in ("attack", "turn", "speed", "target_speed",
+                    "centerline_dist", "on_road"):
+            obs[key].append(channels[key])
         progress_hist.append(progress)
         # the wheel position the replay actually had, in the steering axes'
         # convention (the recorded electrics angle is negated
@@ -428,17 +458,6 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         # video can place the route geometry in the BEV (see _save_offline)
         pose_hist.append((state["pos"], fwd, left)
                          if fwd is not None else None)
-        # on-road determination (mirrors the live env): the car's position
-        # against the road the route runs on - its centerline widened to the
-        # road edges and rasterized - and the strict navigraph check when there
-        # is no route; off-road scales the reward down
-        if route is not None:
-            on_road = route.on_road(state["pos"])
-        else:
-            try:
-                on_road = navigraph.is_on_road(state["pos"])
-            except Exception:
-                on_road = None
         # the reward, with the per-step damage reused from the original episode
         # (the .rpl doesn't record it); the signed route-progress delta and the
         # attack-angle delta come from the rebuilt route, and are 0.0 when the
@@ -459,18 +478,6 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
             attack_delta = abs(float(prev_attack)) - abs(float(attack))
         prev_progress = on_route
         prev_attack = attack
-        # how far this pose sits from the route's centerline: the reward fades to
-        # 0 across CENTERLINE_CORRIDOR metres of it, and the drift term across the
-        # narrower DRIFT_CORRIDOR (see reward.corridor_factor)
-        centerline_dist = (float("nan") if route is None
-                           else route.centerline_distance(state["pos"]))
-        # the speed the route asks for at this pose, read off the same rebuilt
-        # route the live env uses: the reward pays for matching it, so an
-        # offline episode has to be scored with the same ideal speed (see
-        # core.roads.Route.ideal_speed)
-        ideal_speed = (float("nan") if route is None
-                       else route.ideal_speed(state["pos"], drift["airSpeed"],
-                                            on_route))
         reward, comps = compute_reward(
             distance,
             drift["scoreAdded"],
@@ -544,6 +551,9 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
         "attack": np.array(obs["attack"], np.float32),
         "turn": np.array(obs["turn"], np.float32),
         "speed": np.array(obs["speed"], np.float32),
+        "target_speed": np.array(obs["target_speed"], np.float32),
+        "centerline_dist": np.array(obs["centerline_dist"], np.float32),
+        "on_road": np.array(obs["on_road"], np.float32),
     }
     meta = {}
     if ep is not None:
