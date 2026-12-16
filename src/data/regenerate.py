@@ -79,7 +79,7 @@ from beamng_tech_env.core.obs import (
     bev_rotation_angle,
     correct_lidar_bev,
     derive_imu,
-    draw_route_line,
+    draw_route_corridor,
     drift_from_state,
     reanchor_bev,
     state_snapshot,
@@ -89,7 +89,6 @@ from beamng_tech_env.core.roads import (
     Navigraph,
     Route,
     car_grid_axes,
-    route_line_mask,
 )
 from beamng_tech_env.core.rpl import RplTrajectory, game_save_dir, quat_to_axes
 from beamng_tech_env.wrappers import (
@@ -498,12 +497,14 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
             else np.where(road > 0.5, BEV_ROAD_LEVEL, BEV_LEVELS).astype(np.uint8)[None, ...]
         )
         # the corrected LiDAR BEV, exactly as the live env builds it
-        # (core.rig.get_obs): the road-corrected grid, then the route's
-        # centerline painted on it, nothing painted behind that
+        # (core.rig.get_obs): the road-corrected grid, then the road the route
+        # runs on painted on it as the corridor gradient, nothing painted
+        # behind that
         corrected = correct_lidar_bev(lidar, road)
-        if route is not None and route.centerline is not None:
-            corrected = draw_route_line(corrected, route_line_mask(
-                route.centerline, state["pos"], fwd=fwd, left=left))
+        if route is not None:
+            corrected = draw_route_corridor(
+                corrected,
+                route.road_surface().corridor_grid(state["pos"], fwd, left))
         bev.append(corrected)
         action_hist.append(action)
         reward_hist.append(reward)
