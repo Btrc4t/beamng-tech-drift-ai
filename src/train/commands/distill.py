@@ -59,6 +59,7 @@ from train.common import (
     ALGOS,
     DEFAULT_WEIGHT_DECAY,
     action_target,
+    bev_policy_kwargs,
     detect_algo,
     domain_action,
     infer_frames,
@@ -366,13 +367,15 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                distance_cap_kmh: float | None = None, route_random: bool = True,
                idle_spawn_chance: float | None = None, ai_mode: str | None = None,
                ai_speed: float | None = None, ai_aggression: float = 0.3,
-               route_obs: bool | None = None, frames: int | None = None):
+               route_obs: bool | None = None, frames: int | None = None,
+               half_bev: bool = False):
     """The game env in the student's layout - the 20 beams, or the BEV image -
     as a vec env SB3 can consume.
 
     The frame count is the teacher's (read off its saved space), so both models
     are driven over the same states with the same history; an AI teacher has no
-    saved space, so ``frames`` is used (1 by default). Each episode is
+    saved space, so ``frames`` is used (1 by default). ``half_bev`` hands the
+    student only the BEV's forward half. Each episode is
     routed between pins dropped on the road network (route_random) so the
     student is labelled on many different routes instead of the one the farthest
     pin always gives; --fixed-route plans every episode to that farthest pin. ``ai_mode`` hands the car
@@ -380,7 +383,7 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     """
     import beamng_tech_env  # noqa: F401  (registers the env id)
     import gymnasium as gym
-    from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
+    from beamng_tech_env.wrappers import BeamsWrapper, HalfBEVWrapper, RouteObsWrapper
     from stable_baselines3.common.monitor import Monitor
     from stable_baselines3.common.vec_env import DummyVecEnv
 
@@ -401,6 +404,8 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
         env = RouteObsWrapper(env)
     if dest_obs == "beams":
         env = BeamsWrapper(env)
+    if half_bev and dest_obs == "bev":
+        env = HalfBEVWrapper(env)
     # the teacher's own history depth: stacking multiplies one axis of every
     # channel by the frame count, so it is readable off its saved space
     if teacher_space is not None:
@@ -438,6 +443,17 @@ def cmd_distill(args) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     dest_obs = _dest_layout(teacher_space, args.dest_obs)
+    half_bev = args.half_bev
+    if half_bev and dest_obs == "beams":
+        print("note: --half-bev has no effect on a beams student: there is no "
+              "BEV image in its observation")
+        half_bev = False
+    if half_bev and teacher_space is not None and "beams" in teacher_space.spaces:
+        raise SystemExit(
+            f"{teacher_path} observes the beams, and distilling into a "
+            "half-BEV student would have to derive those beams from the cut "
+            "image, which loses everything behind the car; distil into beams "
+            "(--dest-obs beams) or leave the student on the whole BEV")
     env, frames, route_obs = _build_env(
         teacher_space, dest_obs, args.debug_window, log_dir,
         args.distance_cap_kmh, route_random=not args.fixed_route,
@@ -446,7 +462,7 @@ def cmd_distill(args) -> None:
         ai_speed=args.ai_speed,
         ai_aggression=args.ai_aggression,
         route_obs=False if (uses_game_ai and args.no_route_obs) else None,
-        frames=args.frames)
+        frames=args.frames, half_bev=half_bev)
     env_space = env.observation_space
 
     if uses_game_ai:
@@ -470,6 +486,8 @@ def cmd_distill(args) -> None:
     print(f"Student: {student_model.__name__} net_arch={arch}")
 
     policy_kwargs = {"net_arch": arch}
+    # a student looking at a cut-down BEV needs a CNN sized to that grid
+    policy_kwargs.update(bev_policy_kwargs(env_space))
     if args.algo == "ppo" and args.student_std:
         # a distilled policy should not wander: the exploration std of the
         # fresh student is what it drives the game with before it has learned
@@ -536,4 +554,5 @@ def cmd_distill(args) -> None:
         print(f"best agreement so far -> {best_path} (rmse {best_rmse:.4f}, "
               f"{len(episodes)} episodes driven)")
     print(f"continue with: python train.py online "
-          f"{online_flags(args.algo, dest_obs == 'beams', route_obs, frames)}")
+          f"{online_flags(args.algo, dest_obs == 'beams', route_obs, frames,
+                          half_bev)}")

@@ -35,7 +35,9 @@ frame history: every channel carries N frames, taken at the growth-rate offsets
 0, 1, 2, 3, 5, 8 ... back from the current step rather than the last N
 consecutive steps, so the same count covers a longer stretch of driving (the
 layout is SB3's stacking, saved in the model, so ``drive`` picks it up by
-itself). ``--ai-data`` also
+itself). ``--half-bev`` cuts the BEV image to its forward half - the top rows,
+the ground the car is heading into - so the policy's image is half as tall while
+the env still renders the whole grid. ``--ai-data`` also
 trains on the synthetic AI driving data (``data/ai``, collected with
 ``data.collect --ai``). A split dataset (one split into ``train/`` and
 ``validation/`` by ``data.curate split``) trains on its ``train`` split by
@@ -187,6 +189,15 @@ def main() -> None:
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
+    p.add_argument("--half-bev", action="store_true",
+                   help="observe only the forward half of the BEV image (its "
+                        "top BEV_N // 2 rows, the ground the car is heading "
+                        "into) instead of the whole 64x64 grid. The env still "
+                        "computes the full BEV; only the observation is cut, so "
+                        "the CNN input is half as tall. Only means anything with "
+                        "the BEV image, so it does nothing with --beams. The "
+                        "layout is stored in the model, so drive/eval read it "
+                        "back (default: the full BEV)")
     p.add_argument("--distance-cap-kmh", type=float, default=None,
                    help="the speed (kph) beyond which the route-progress reward "
                         "stops growing: one step pays for at most the metres "
@@ -275,6 +286,11 @@ def main() -> None:
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
+    p.add_argument("--half-bev", action="store_true",
+                   help="imitate with only the forward half of the BEV image "
+                        "(its top BEV_N // 2 rows) as the observation; the "
+                        "recorded episodes keep the whole grid and the cut is "
+                        "made when the buffer is built (default: the full BEV)")
     p.add_argument("--frames", type=int, default=1,
                    help="imitate with N frames of every channel as the "
                         "observation, at the growth-rate offsets back from each "
@@ -352,6 +368,12 @@ def main() -> None:
                         "re-derived from the student's layout, so a beams-only "
                         "teacher can teach a convolutional student and the other "
                         "way round")
+    p.add_argument("--half-bev", action="store_true",
+                   help="train the student on only the forward half of the BEV "
+                        "image (its top BEV_N // 2 rows); needs the student to "
+                        "observe the image, so a beams teacher distilling into "
+                        "a half-BEV student is not possible (default: the full "
+                        "BEV)")
     p.add_argument("--distance-cap-kmh", type=float, default=None,
                    help="the speed (kph) beyond which the route-progress reward "
                         "stops growing (default 50; 0 removes the cap)")

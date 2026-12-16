@@ -15,9 +15,13 @@ from pathlib import Path
 import gymnasium as gym
 import numpy as np
 import torch as th
-from beamng_tech_env.core.constants import N_BEAMS
+from beamng_tech_env.core.constants import BEV_N, N_BEAMS
 from stable_baselines3 import PPO, TD3
 from stable_baselines3.common.preprocessing import is_image_space
+from stable_baselines3.common.torch_layers import (
+    BaseFeaturesExtractor,
+    FlattenExtractor,
+)
 from stable_baselines3.common.vec_env import VecEnvWrapper
 from stable_baselines3.common.vec_env.stacked_observations import StackedObservations
 from stable_baselines3.ppo import MultiInputPolicy as PpoPolicy
@@ -158,22 +162,28 @@ def domain_action(policy, raw):
 
 
 def _obs_keys(space):
-    """The key set of a gymnasium Dict observation space (None if not a Dict).
+    """The observation layout of a gymnasium Dict space, as something comparable
+    (None if it is not a Dict).
 
-    The keys uniquely identify the observation layout (e.g. ``beams`` vs the
-    ``bev`` image), so two spaces are resume-compatible iff their key sets
-    match."""
+    The keys identify the layout (the beams vs the BEV image, the route channels
+    or not), and so does the BEV's row count: a checkpoint trained on the BEV's
+    forward half (--half-bev) cannot be resumed into a run observing the whole
+    grid, or the other way round. Two spaces are resume-compatible iff both
+    match.
+    """
     if space is None:
         return None
-    if hasattr(space, "spaces"):
-        return set(space.spaces.keys())
-    return None
+    if not hasattr(space, "spaces"):
+        return None
+    image = space.spaces.get("bev")
+    rows = getattr(image, "shape", (None, None))[1] if image is not None else None
+    return frozenset(space.spaces.keys()), rows
 
 
-def _model_obs_keys(path) -> set | None:
-    """The observation-space keys of a saved SB3 model (from the zip's data),
-    or None if it cannot be read (the caller then skips the compatibility
-    check and lets SB3's own load-time check decide)."""
+def _model_obs_keys(path):
+    """The observation layout of a saved SB3 model (from the zip's data), or
+    None if it cannot be read (the caller then skips the compatibility check and
+    lets SB3's own load-time check decide)."""
     try:
         with zipfile.ZipFile(path) as z:
             data = json.loads(z.read("data"))
@@ -227,15 +237,16 @@ def model_obs_space(path):
 
 
 def observation_layout(space, base_space=None):
-    """What an observation space observes, as ``(beams, route_obs, frames)``.
+    """What an observation space observes, as ``(beams, route_obs, frames, half_bev)``.
 
     ``beams`` is True when the layout carries the 20 derived ultrasonic beams
     instead of the LiDAR BEV image, ``route_obs`` when it carries the route
-    channels (attack/turn/speed), and ``frames`` how many frames it stacks,
-    read off ``base_space`` (the unstacked env space). A beams-only model has no
-    image channel to compare against, so its frame count falls back to its beam
-    channel's length over the 20 beams. This is what tells a run which flags a
-    saved model needs before the model, and the game, are built.
+    channels (attack/turn/speed), ``frames`` how many frames it stacks, read off
+    ``base_space`` (the unstacked env space), and ``half_bev`` when the BEV image
+    it carries is only its forward half. A beams-only model has no image channel
+    to compare against, so its frame count falls back to its beam channel's
+    length over the 20 beams. This is what tells a run which flags a saved model
+    needs before the model, and the game, are built.
     """
     keys = set(getattr(space, "spaces", {}))
     frames = infer_frames(space, base_space) if base_space is not None else 1
@@ -243,16 +254,35 @@ def observation_layout(space, base_space=None):
         shape = space.spaces["beams"].shape
         if shape and shape[0] % N_BEAMS == 0:
             frames = shape[0] // N_BEAMS
-    return "beams" in keys, {"attack", "turn", "speed"} <= keys, frames
+    return ("beams" in keys, {"attack", "turn", "speed"} <= keys, frames,
+           infer_half_bev(space, base_space))
+
+
+def infer_half_bev(model_space, base_space=None) -> bool:
+    """Whether a saved model consumes the BEV's forward half (its top rows).
+
+    ``--half-bev`` keeps the image's columns and drops its back rows, so a model
+    trained that way carries a "bev" channel half as tall as the one the env
+    produces and just as wide. With no base space to compare against, the env's
+    own grid (BEV_N rows) is the reference. A layout with no image channel, or
+    one whose rows do not line up with a half grid, reads as the full BEV.
+    """
+    image = getattr(model_space, "spaces", {}).get("bev")
+    if image is None or len(image.shape) != 3:
+        return False
+    base = getattr(base_space, "spaces", {}).get("bev")
+    rows = base.shape[1] if base is not None else BEV_N
+    return image.shape[2] == BEV_N and image.shape[1] * 2 == rows
 
 
 def online_flags(algo: str, use_beams: bool = False, route_obs: bool = True,
-                 frames: int = 1) -> str:
+                 frames: int = 1, half_bev: bool = False) -> str:
     """The `online` flags that build a given observation layout.
 
     A model only loads into an env with the observation space it was trained on,
     so this is how a run says "train on this layout": the beams instead of the
-    BEV image, no route channels, N stacked frames."""
+    BEV image, no route channels, N stacked frames, and the BEV cut to its
+    forward half."""
     flags = f"--algo {algo}"
     if use_beams:
         flags += " --beams"
@@ -260,6 +290,8 @@ def online_flags(algo: str, use_beams: bool = False, route_obs: bool = True,
         flags += " --no-route-obs"
     if frames > 1:
         flags += f" --frames {frames}"
+    if half_bev:
+        flags += " --half-bev"
     return flags
 
 
@@ -314,6 +346,91 @@ def _latest_bc_model(models_root: Path, algo: str) -> Path | None:
     if not models:
         return None
     return max(models, key=lambda p: p.stat().st_mtime)
+
+
+# -- a feature extractor that fits a cut-down BEV --------------------------
+class BevFeatureExtractor(th.nn.Module):
+    """A small convolutional stack over the BEV image, sized to the grid it is
+    handed.
+
+    SB3's own CNN feature extractor is built for a 64x64 image: on a BEV cut to
+    its forward half (32 rows) its kernels run out of input. This one keeps the
+    same shape of computation - a couple of convolutions, then a flat vector for
+    the policy's MLP - but counts the output size from the grid it is given, so
+    a whole and a half BEV both train a convolutional policy.
+    """
+
+    def __init__(self, observation_space, features_dim: int = 64,
+                 normalized_image: bool = False):
+        super().__init__()
+        channels, rows, cols = observation_space.shape
+        self.normalized_image = normalized_image
+        self.features_dim = features_dim
+        layers, width = [], channels
+        for kernel, stride, out in ((5, 2, 32), (3, 2, 64)):
+            layers += [th.nn.Conv2d(width, out, kernel, stride), th.nn.ReLU()]
+            width = out
+            rows = (rows - kernel) // stride + 1
+            cols = (cols - kernel) // stride + 1
+        layers.append(th.nn.Flatten())
+        self.features = th.nn.Sequential(*layers)
+        self.network = th.nn.Linear(width * rows * cols, features_dim)
+
+    def forward(self, observations):
+        if self.normalized_image:
+            observations = observations / 255.0
+        return self.network(self.features(observations))
+
+
+class BevCombinedExtractor(BaseFeaturesExtractor):
+    """SB3's CombinedExtractor with the BEV-sized CNN in place of its NatureCNN.
+
+    A Dict observation mixes vector channels (flattened straight into the MLP)
+    with the BEV image, which SB3 always runs through a CNN built for a 64x64
+    image; only that one extractor is swapped, so a shorter BEV still trains a
+    convolutional policy.
+    """
+
+    def __init__(self, observation_space, features_dim: int = 64,
+                 normalized_image: bool = False):
+        super().__init__(observation_space, features_dim)
+        extractors = {}
+        total_dim = 0
+        for key, subspace in observation_space.spaces.items():
+            if is_image_space(subspace, normalized_image=normalized_image):
+                extractors[key] = BevFeatureExtractor(subspace, features_dim,
+                                                     normalized_image)
+                total_dim += features_dim
+            else:
+                extractor = FlattenExtractor(subspace)
+                extractors[key] = extractor
+                total_dim += extractor.features_dim
+        self.extractors = th.nn.ModuleDict(extractors)
+        # the policy's MLP takes the concatenation of every channel's features
+        self._features_dim = total_dim
+
+    def forward(self, observations):
+        return th.cat([self.extractors[key](observations[key])
+                       for key in self.extractors], dim=-1)
+
+
+def _bev_needs_own_cnn(space) -> bool:
+    """True when a Dict observation carries a BEV image SB3's default CNN cannot
+    run: an image shorter than the env's full 64x64 grid (a --half-bev one)."""
+    image = getattr(space, "spaces", {}).get("bev")
+    return bool(is_image_space(image) and image.shape[1] < BEV_N)
+
+
+def bev_policy_kwargs(space) -> dict:
+    """The SB3 policy kwargs a BEV observation layout needs.
+
+    Empty when there is no BEV image to extract (the beams) or when the image is
+    the env's full 64x64 grid, which SB3's own CNN handles; any shorter image -
+    a --half-bev one, stacked frames of it included - gets the extractor sized to
+    its grid instead.
+    """
+    return {"features_extractor_class": BevCombinedExtractor} \
+        if _bev_needs_own_cnn(space) else {}
 
 
 # -- frame stacking (the SB3 convention) ------------------------------------

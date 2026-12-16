@@ -614,7 +614,7 @@ def test_bc_without_a_split_has_no_validation(tiny_env, tmp_path, capsys):
                 steps=5, batch_size=8, lr=1e-3, entropy_coef=0.0,
                 log_every=5, device="cpu", init=None,
                 out=str(tmp_path / "bc_flat.zip"),
-                beams=False, frames=1,
+                beams=False, frames=1, half_bev=False,
                 no_synthetic=True,
                 ai_data=False)
     cmd_offline(args)

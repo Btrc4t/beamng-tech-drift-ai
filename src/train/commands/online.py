@@ -38,7 +38,7 @@ from beamng_tech_env.core.constants import (
     pedals_from_action,
     steering_position_from_action,
 )
-from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
+from beamng_tech_env.wrappers import BeamsWrapper, HalfBEVWrapper, RouteObsWrapper
 from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecEnvWrapper
@@ -49,6 +49,7 @@ from train.common import (
     ResumeFrom,
     _model_action_dim,
     apply_weight_decay,
+    bev_policy_kwargs,
     find_latest_model,
     frame_stack,
     model_obs_space,
@@ -439,6 +440,12 @@ def _online_model_kwargs(args, env, log_dir) -> dict:
             dim = _action_dim(env)
             kwargs["action_noise"] = NormalActionNoise(
                 mean=np.zeros(dim), sigma=np.full(dim, args.action_noise))
+    # a BEV cut to its forward half is too short for SB3's own CNN feature
+    # extractor, so the image channel gets one sized to the grid (see common)
+    extractor_kwargs = bev_policy_kwargs(env.observation_space)
+    if extractor_kwargs:
+        kwargs["policy_kwargs"] = {**(kwargs.get("policy_kwargs") or {}),
+                                   **extractor_kwargs}
     return kwargs
 
 
@@ -499,7 +506,8 @@ def _apply_action_std(model, args) -> None:
     print(f"action std set to {args.action_std:g}")
 
 
-def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int):
+def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int,
+                       half_bev: bool = False):
     """The observation layout an ``--init`` model needs, reconciled with the flags.
 
     SB3 refuses to bind a model to an env whose observation space differs from
@@ -513,8 +521,8 @@ def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int):
     space = model_obs_space(args.init)
     if space is None:
         # the zip carries no readable space: let SB3's own check decide
-        return use_beams, use_route_obs, frames
-    model_beams, model_route, model_frames = observation_layout(
+        return use_beams, use_route_obs, frames, half_bev
+    model_beams, model_route, model_frames, model_half = observation_layout(
         space, make_observation_space())
     problems = []
 
@@ -541,6 +549,17 @@ def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int):
         else:
             problems.append(f"it consumes {model_frames} frames, this run "
                             f"stacks {frames} (--frames {model_frames})")
+    if half_bev and model_beams:
+        problems.append("it observes the beams, which carry no BEV image to cut, "
+                        "while this run asks for a half BEV (--half-bev)")
+    elif model_half != half_bev:
+        if half_bev:
+            problems.append("it observes the whole BEV image, this run cuts it "
+                            "to its forward half (--half-bev)")
+        else:
+            half_bev = True
+            print(f"{args.init} observes the BEV's forward half: running with "
+                  "--half-bev")
 
     model_action_dim = _model_action_dim(args.init)
     if (model_action_dim is not None
@@ -552,9 +571,10 @@ def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int):
         raise SystemExit(
             f"{args.init} cannot be loaded into this run: " + "; ".join(problems)
             + "\ntrain it with: train.py online "
-            + online_flags(args.algo, model_beams, model_route, model_frames)
+            + online_flags(args.algo, model_beams, model_route, model_frames,
+                           model_half)
         )
-    return use_beams, use_route_obs, frames
+    return use_beams, use_route_obs, frames, half_bev
 
 
 def cmd_online(args) -> None:
@@ -569,11 +589,19 @@ def cmd_online(args) -> None:
     use_beams = args.beams
     use_route_obs = not args.no_route_obs
     frames = args.frames
+    half_bev = args.half_bev
+    if half_bev and use_beams:
+        # the beams come from the whole BEV: cutting the image would cut the
+        # bearings behind the car too, and the image is not in the observation
+        print("note: --half-bev has no effect with --beams: there is no BEV "
+              "image in the observation, and the beams still sweep the whole "
+              "circle")
+        half_bev = False
     if args.init:
         # the env is built before the model loads, so the model's own layout has
         # to be read off its zip first (see _match_init_layout)
-        use_beams, use_route_obs, frames = _match_init_layout(
-            args, use_beams, use_route_obs, frames)
+        use_beams, use_route_obs, frames, half_bev = _match_init_layout(
+            args, use_beams, use_route_obs, frames, half_bev)
 
     def _wrap_sub_env(env):
         if use_route_obs:
@@ -584,6 +612,10 @@ def cmd_online(args) -> None:
             # the beams observation swaps the BEV image for 20 ultrasonic beams;
             # a policy reads one or the other, never both
             env = BeamsWrapper(env)
+        if half_bev:
+            # only the image the policy reads gets shorter: the env still builds
+            # the whole BEV, road-corrected and with the route corridor on it
+            env = HalfBEVWrapper(env)
         return env
 
     if endpoints is not None:

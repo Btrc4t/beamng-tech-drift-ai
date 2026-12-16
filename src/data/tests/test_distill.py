@@ -301,7 +301,7 @@ def test_online_init_adapts_to_the_model_layout(tmp_path, tiny_env):
     model.save(path)
 
     assert _match_init_layout(SimpleNamespace(init=str(path), algo="ppo"),
-                             False, True, 1) == (True, True, frames)
+                             False, True, 1) == (True, True, frames, False)
 
     # flags that contradict the model: stop, and say what the model needs
     with pytest.raises(SystemExit) as exc:
@@ -321,4 +321,4 @@ def test_online_init_adapts_to_the_model_layout(tmp_path, tiny_env):
                            True, True, 1)
     assert "--beams" in str(exc.value)
     assert _match_init_layout(SimpleNamespace(init=str(bev_path), algo="ppo"),
-                              False, True, 1) == (False, True, 1)
+                              False, True, 1) == (False, True, 1, False)

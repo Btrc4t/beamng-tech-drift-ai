@@ -4,9 +4,10 @@
 with it, deterministically. The env is wrapped to match the model's
 observation: RouteObsWrapper (the route channels attack/turn/speed) when the
 model consumes them (the default training observation), BeamsWrapper when it
-consumes the 20 derived beams instead of the BEV image, and the same frame
-stacking it was trained with (read off the model's observation space, so a
-model trained without stacking drives on single frames).
+consumes the 20 derived beams instead of the BEV image, HalfBEVWrapper when its
+BEV image is only the forward half, and the same frame stacking it was trained
+with (read off the model's observation space, so a model trained without
+stacking drives on single frames).
 With ``--episodes N`` it drives N scenarios back to back, each a fresh reset on
 a different (reproducible) pin of the road network.
 """
@@ -16,10 +17,10 @@ from pathlib import Path
 import beamng_tech_env  # noqa: F401
 import gymnasium as gym
 import numpy as np
-from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
+from beamng_tech_env.wrappers import BeamsWrapper, HalfBEVWrapper, RouteObsWrapper
 from stable_baselines3.common.vec_env import DummyVecEnv
 
-from train.common import detect_algo, frame_stack, infer_frames, model_obs_space
+from train.common import detect_algo, frame_stack, infer_frames, infer_half_bev, model_obs_space
 
 
 def cmd_drive(args) -> None:
@@ -41,13 +42,19 @@ def cmd_drive(args) -> None:
     # the frame count the model was trained with: stacking multiplies one axis
     # of every channel by that count, so it is readable off the saved space
     from beamng_tech_env.envs.base import make_observation_space
-    frames = infer_frames(space, make_observation_space())
+    base_space = make_observation_space()
+    frames = infer_frames(space, base_space)
+    # a model trained on the BEV's forward half only loads into an env that cuts
+    # the image the same way
+    half_bev = infer_half_bev(space, base_space)
 
     env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human")
     if use_route_obs:
         env = RouteObsWrapper(env)
     if use_beams:
         env = BeamsWrapper(env)
+    if half_bev:
+        env = HalfBEVWrapper(env)
     if args.debug_window:
         # the display thread gets every frame the agent sees; the agent loop
         # only pays for a non-blocking queue put (see debug.py); it wraps the
