@@ -64,8 +64,9 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
     mode: "beams" (20 floats, the default) or the raw "bev" image, with every
     step observed as the ``frames`` frames at the growth-rate offsets back from
-    it (0, 1, 2, 3, 5, 8, ...; 1 = no stacking). ``half_bev`` keeps only the
-    image's forward half, the way the online env's ``--half-bev`` does. ``done``
+    it (spaced by the growth rate: 0, 1, 3, 6, 11, 19, ...; 1 = no stacking).
+    ``half_bev`` keeps only the image's forward half, the way the online env's
+    ``--half-bev`` does. ``done``
     is the terminated flag and each info carries TimeLimit.truncated so SB3
     bootstraps across truncations.
 
