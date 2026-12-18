@@ -39,13 +39,14 @@ ALGOS = {
 # per-algo default gradient steps for `offline`
 DEFAULT_STEPS = {"ppo": 100_000, "td3": 100_000}
 
-# Weight decay on TD3's actor and critic. TD3's actor ends in a tanh squashed
-# into the action bounds, and maximising the critic drives its logits out into
-# the flat tail, where tanh is exactly 1.0 and its derivative exactly 0: from
-# there the actor receives no gradient at all and commands one action forever.
-# Weight decay is the only term that still acts at that point, because it
-# pushes on the weights directly rather than through the activation.
-DEFAULT_WEIGHT_DECAY = 1e-3
+# Weight decay on TD3's actor and critic, off by default (SB3 never sets it).
+# TD3's actor ends in a tanh squashed into the action bounds, and maximising the
+# critic can drive its logits out into the flat tail, where tanh is exactly 1.0
+# and its derivative exactly 0: from there the actor receives no gradient at all
+# and commands one action forever. Weight decay is the only term that still acts
+# at that point, because it pushes on the weights directly rather than through
+# the activation, so it is worth trying (1e-3) when the actor saturates.
+DEFAULT_WEIGHT_DECAY = 0.0
 
 
 def apply_weight_decay(model, weight_decay: float) -> None:

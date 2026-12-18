@@ -493,9 +493,12 @@ def test_bc_td3_regression(tiny_env, tmp_path, capsys):
 
     from train.common import DEFAULT_WEIGHT_DECAY, apply_weight_decay
 
+    # the shipped default is SB3's own behaviour: no decay
+    assert DEFAULT_WEIGHT_DECAY == 0.0
+    decay = 1e-3  # the value a run uses when the tanh actor saturates
     args = argparse.Namespace(algo="td3", steps=60, batch_size=32, lr=3e-3,
                               entropy_coef=0.0, log_every=30, device="cpu",
-                              weight_decay=DEFAULT_WEIGHT_DECAY,
+                              weight_decay=decay,
                               init=None, out=str(tmp_path / "bc_td3.zip"))
     train_bc(args, buffer, dataset.observation_space, dataset.action_space)
     out = capsys.readouterr().out
@@ -509,11 +512,11 @@ def test_bc_td3_regression(tiny_env, tmp_path, capsys):
     action, _ = model.predict(obs, deterministic=True)
     assert action.shape == dataset.action_space.shape
     # online runs resume from these checkpoints, and SB3 restores the optimiser
-    # state from the zip, so the decay that keeps TD3's tanh actor out of the
-    # saturated corner has to be re-applied to the loaded model
-    apply_weight_decay(model, DEFAULT_WEIGHT_DECAY)
-    assert model.actor.optimizer.param_groups[0]["weight_decay"] == DEFAULT_WEIGHT_DECAY
-    assert model.critic.optimizer.param_groups[0]["weight_decay"] == DEFAULT_WEIGHT_DECAY
+    # state from the zip, so the decay asked for has to be re-applied to the
+    # loaded model
+    apply_weight_decay(model, decay)
+    assert model.actor.optimizer.param_groups[0]["weight_decay"] == decay
+    assert model.critic.optimizer.param_groups[0]["weight_decay"] == decay
 
 
 def test_bc_saves_on_interrupt(tiny_env, tmp_path, monkeypatch):
@@ -1517,6 +1520,7 @@ def test_regen_offline_roundtrip():
         BEV_CURB_LEVEL,
         BEV_N,
         BEV_ROAD_LEVEL,
+        DRIVING_REWARD,
         TICK_DT,
         gear_to_action,
     )
@@ -1607,15 +1611,15 @@ def test_regen_offline_roundtrip():
     np.testing.assert_allclose(out["action"][:, :STEERING_AXES], 0.0, atol=1e-6)
     # the road covers the road the car is on
     assert (road > 0.5).any(axis=(1, 2)).all()
-    # the reward: zero - the offline regeneration has no route (the signed
-    # distance reward is 0.0), the car drives straight (no drift), and the
-    # damage is 0
-    np.testing.assert_allclose(out["reward"], 0.0, atol=0.02)
+    # the reward: the driving bonus and nothing else - the offline regeneration has
+    # no route (the signed distance reward is 0.0), the car drives straight (no
+    # drift), the damage is 0, and the recorded pedals pay the fixed bonus
+    np.testing.assert_allclose(out["reward"], DRIVING_REWARD, atol=0.02)
     assert out["info"][0]["reward_components"]["dmg_delta"] == 0.0
     # the episode's flags/replay are carried over
     assert np.array_equal(out["truncated"], ep["truncated"])
     assert str(out["meta"]["replay"]) == "replays/x.rpl"
-    np.testing.assert_allclose(float(out["meta"]["ep_reward"]), 0.0,
+    np.testing.assert_allclose(float(out["meta"]["ep_reward"]), T * DRIVING_REWARD,
                                atol=1e-3)
 
     # an episode the .rpl can't match is skipped (None): a profile with no

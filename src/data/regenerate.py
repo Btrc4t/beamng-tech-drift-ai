@@ -489,12 +489,10 @@ def _regenerate_offline(ep, rpl, navigraph, steering_lag=DEFAULT_STEERING_LAG):
             centerline_dist=centerline_dist,
             airspeed=drift["airSpeed"],
             ideal_speed=ideal_speed,
-            # the pedals and the gear the replay had, so a car parked on the
-            # route is charged the idle penalty the live env charges; a
-            # recording with no electrics at all is not read as idling
+            # the pedal and the gear the replay had, so a regenerated step pays the
+            # driving bonus the live env would; a recording with no electrics at all
+            # is not read as driving
             throttle=th if e else None,
-            brake=brake if e else None,
-            parking_brake=pb if e else None,
             gear=int(round(gear)) if e else None,
         )
         if "ffb" in obs_in:

@@ -181,11 +181,12 @@ def main() -> None:
                         "(default: 0.1; 0 = no exploration)")
     p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY,
                    help="TD3-only: weight decay on the actor and critic "
-                        "(default: 1e-3). TD3's actor ends in a tanh squashed "
-                        "into the action bounds, and maximising the critic drives "
-                        "its logits into the flat tail, where the tanh derivative "
-                        "is exactly 0 and the actor stops learning; decay is the "
-                        "one term that still acts there. 0 = SB3's behaviour")
+                        "(default: 0, SB3's behaviour). TD3's actor ends in a tanh "
+                        "squashed into the action bounds, and maximising the critic "
+                        "can drive its logits into the flat tail, where the tanh "
+                        "derivative is exactly 0 and the actor stops learning; decay "
+                        "is the one term that still acts there (1e-3 is the value "
+                        "that has worked here)")
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
@@ -272,8 +273,9 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY,
                    help="TD3-only: weight decay on the cloned policy (default: "
-                        "1e-3), which keeps TD3's tanh actor from drifting into "
-                        "the saturated corner where it can no longer move")
+                        "0, SB3's behaviour), which can keep TD3's tanh actor from "
+                        "drifting into the saturated corner where it can no longer "
+                        "move")
     p.add_argument("--entropy-coef", type=float, default=0.0,
                    help="PPO-only entropy bonus coefficient (unused for TD3)")
     p.add_argument("--init", type=str, default=None,
@@ -402,8 +404,9 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY,
                    help="weight decay on the student's cloned weights (default: "
-                        "1e-3), which keeps a TD3 student's tanh actor out of the "
-                        "saturated corner where it can no longer move")
+                        "0, SB3's behaviour), which can keep a TD3 student's tanh "
+                        "actor out of the saturated corner where it can no longer "
+                        "move")
     p.add_argument("--memory", type=int, default=20_000,
                    help="size of the rolling label buffer on the CPU; with "
                         "--frames N every stored observation carries N frames, "
