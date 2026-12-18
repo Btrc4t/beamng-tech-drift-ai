@@ -249,7 +249,11 @@ def test_the_game_ai_labels_the_steps_it_drives(tiny_env):
     best, episodes = run_distillation(teacher, student, env, steps=600,
                                       train_freq=1, batch_size=64, lr=3e-3,
                                       memory=400, student_mix=0.0,
-                                      log_every=200, device=CPU, seed=7)
+                                      log_every=200, device=CPU, seed=7,
+                                      # the copied action is only checkable if the
+                                      # deterministic actor stays out of the tanh's
+                                      # saturated corners, which is what decay does
+                                      weight_decay=1e-3)
     # the AI read back an action for the steps it drove, and the student copied
     # it; the steps where the vec env reset the episode carry no read-back
     assert teacher.labels > 0
