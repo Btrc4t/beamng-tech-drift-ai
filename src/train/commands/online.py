@@ -133,10 +133,11 @@ class RewardComponentsCallback(BaseCallback):
         """Log what the policy commanded this step, steering especially.
 
         SB3 clips continuous actions to the action space bounds, so a policy
-        that drives both steering axes to 1.0 saturates the pair and nets out to
-        a centred wheel. The two axes and their difference make that visible in
-        TensorBoard alongside the decoded wheel angle; the observed wheel angle
-        next to them shows whether the command actually reached the car.
+        that drives both steering axes to 1.0 saturates the pair, and with no
+        winner the wheel is centred. The two axes and the magnitude the winner
+        carries make that visible in TensorBoard alongside the decoded wheel
+        angle; the observed wheel angle next to them shows whether the command
+        actually reached the car.
         """
         actions = self.locals.get("clipped_actions")
         if actions is None:
@@ -147,10 +148,11 @@ class RewardComponentsCallback(BaseCallback):
         decoded, lefts, rights, ratios = [], [], [], []
         for action in np.asarray(actions, float):
             left, right = action[:STEERING_AXES]
-            decoded.append(steering_position_from_action(action[:STEERING_AXES], lock))
+            deg = steering_position_from_action(action[:STEERING_AXES], lock)
+            decoded.append(deg)
             lefts.append(float(left))
             rights.append(float(right))
-            ratios.append(abs(float(right) - float(left)))
+            ratios.append(abs(deg) / lock)
         self._tb_writer.add_scalar("action/steering_deg", float(np.mean(decoded)), step)
         self._tb_writer.add_scalar("action/steering_left", float(np.mean(lefts)), step)
         self._tb_writer.add_scalar("action/steering_right", float(np.mean(rights)), step)
