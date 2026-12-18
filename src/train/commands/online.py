@@ -208,10 +208,11 @@ class RewardComponentsCallback(BaseCallback):
                 self._tb_writer.add_scalar(f"reward/{key}", float(value), step)
         dones = self.locals.get("dones")
         current_done = bool(np.any(dones)) if dones is not None else False
-        # the env sets failure_reason only on a crash (damage / tire flat), so
-        # this captures the bird's-eye view at the moment of impact; when the
-        # env is wrapped (e.g. BeamsWrapper), the obs carries no BEV, so fall
-        # back to the raw env's last one
+        # the env sets failure_reason when an episode ends in failure (damage, a
+        # flat tire, or leaving the road it was meant to drive), so this captures
+        # the bird's-eye view at the moment the episode stops; when the env is
+        # wrapped (e.g. BeamsWrapper), the obs carries no BEV, so fall back to the
+        # raw env's last one
         if last_info.get("failure_reason"):
             bev = self.locals.get("new_obs", {}).get("bev")
             if bev is None:
