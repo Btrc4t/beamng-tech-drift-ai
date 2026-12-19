@@ -210,6 +210,12 @@ def main() -> None:
                         "respawn pose and starts the next episode on a fresh "
                         "pin of the road network (default 0.05; 0 keeps the "
                         "pose it stopped at)")
+    p.add_argument("--no-off-road-termination", action="store_true",
+                   help="do not end an episode when the car has been off the road "
+                        "it is meant to drive for OFFROAD_TERMINATION_STEPS steps "
+                        "in a row: it keeps driving, those steps still pay nothing, "
+                        "and the episode still ends on damage or the route and "
+                        "reward timeouts (default: leaving the road ends it)")
     p.add_argument("--no-route-obs", action="store_true",
                    help="don't add the route channels (attack/turn/speed) to "
                         "the observation (they are on by default)")
@@ -321,6 +327,9 @@ def main() -> None:
                    help="show a live cv2 debug window (BEV + beams + "
                         "telemetry) on a background thread, so the agent "
                         "loop is not slowed (needs a display)")
+    p.add_argument("--no-off-road-termination", action="store_true",
+                   help="let the model drive off the road without the episode "
+                        "ending (those steps still pay nothing)")
     p.set_defaults(func=cmd_drive)
 
     p = sub.add_parser("bootstrap",
@@ -383,6 +392,10 @@ def main() -> None:
                    help="chance that an episode cut by the reward floor starts "
                         "the next one on a fresh pin of the road network instead "
                         "of respawning where it stalled (default 0.05)")
+    p.add_argument("--no-off-road-termination", action="store_true",
+                   help="do not end an episode when the student has been off the "
+                        "road it is meant to drive for OFFROAD_TERMINATION_STEPS "
+                        "steps in a row (default: leaving the road ends it)")
     p.add_argument("--fixed-route", action="store_true",
                    help="route every episode to the farthest pin of the road "
                         "network instead of drawing a random goal, so "

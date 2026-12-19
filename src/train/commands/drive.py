@@ -48,7 +48,8 @@ def cmd_drive(args) -> None:
     # the image the same way
     half_bev = infer_half_bev(space, base_space)
 
-    env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human")
+    env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human",
+                   off_road_termination=not args.no_off_road_termination)
     if use_route_obs:
         env = RouteObsWrapper(env)
     if use_beams:

@@ -636,10 +636,14 @@ def cmd_online(args) -> None:
         if args.idle_spawn_chance is not None:
             print("--idle-spawn-chance is a host-side flag: set it on each "
                   "host_game.py instead")
+        if args.no_off_road_termination:
+            print("--no-off-road-termination is a host-side flag: set it on each "
+                  "host_game.py instead")
     else:
         env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human",
                        distance_cap_kmh=args.distance_cap_kmh,
-                       idle_spawn_chance=args.idle_spawn_chance)
+                       idle_spawn_chance=args.idle_spawn_chance,
+                       off_road_termination=not args.no_off_road_termination)
         env = _wrap_sub_env(env)
         inner_env = env  # gym.make's wrapper; the callback unwraps it to the raw env
         env = Monitor(env, filename=str(log_dir / "monitor.csv"))
