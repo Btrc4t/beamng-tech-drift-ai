@@ -4,8 +4,9 @@
 with it, deterministically. The env is wrapped to match the model's
 observation: RouteObsWrapper (the route channels attack/turn/speed) when the
 model consumes them (the default training observation), BeamsWrapper when it
-consumes the 20 derived beams instead of the BEV image, HalfBEVWrapper when its
-BEV image is only the forward half, and the same frame stacking it was trained
+consumes the 20 derived beams instead of the BEV image, BEVCropWrapper when its
+BEV image is only part of the grid (the forward half, or the quarter in front of
+the car), and the same frame stacking it was trained
 with (read off the model's observation space, so a model trained without
 stacking drives on single frames).
 With ``--episodes N`` it drives N scenarios back to back, each a fresh reset on
@@ -17,10 +18,10 @@ from pathlib import Path
 import beamng_tech_env  # noqa: F401
 import gymnasium as gym
 import numpy as np
-from beamng_tech_env.wrappers import BeamsWrapper, HalfBEVWrapper, RouteObsWrapper
+from beamng_tech_env.wrappers import BeamsWrapper, BEVCropWrapper, RouteObsWrapper
 from stable_baselines3.common.vec_env import DummyVecEnv
 
-from train.common import detect_algo, frame_stack, infer_frames, infer_half_bev, model_obs_space
+from train.common import detect_algo, frame_stack, infer_bev_crop, infer_frames, model_obs_space
 
 
 def cmd_drive(args) -> None:
@@ -44,9 +45,9 @@ def cmd_drive(args) -> None:
     from beamng_tech_env.envs.base import make_observation_space
     base_space = make_observation_space()
     frames = infer_frames(space, base_space)
-    # a model trained on the BEV's forward half only loads into an env that cuts
-    # the image the same way
-    half_bev = infer_half_bev(space, base_space)
+    # a model trained on a cut BEV only loads into an env that cuts the image
+    # the same way
+    bev_crop = infer_bev_crop(space, base_space)
 
     env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human",
                    off_road_termination=not args.no_off_road_termination,
@@ -55,8 +56,8 @@ def cmd_drive(args) -> None:
         env = RouteObsWrapper(env)
     if use_beams:
         env = BeamsWrapper(env)
-    if half_bev:
-        env = HalfBEVWrapper(env)
+    if bev_crop != "full":
+        env = BEVCropWrapper(env, bev_crop)
     if args.debug_window:
         # the display thread gets every frame the agent sees; the agent loop
         # only pays for a non-blocking queue put (see debug.py); it wraps the

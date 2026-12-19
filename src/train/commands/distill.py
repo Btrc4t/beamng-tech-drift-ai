@@ -368,15 +368,16 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                idle_spawn_chance: float | None = None, ai_mode: str | None = None,
                ai_speed: float | None = None, ai_aggression: float = 0.3,
                route_obs: bool | None = None, frames: int | None = None,
-               half_bev: bool = False, route_walk: bool = False,
+               bev_crop: str = "full", route_walk: bool = False,
                off_road_termination: bool = True):
     """The game env in the student's layout - the 20 beams, or the BEV image -
     as a vec env SB3 can consume.
 
     The frame count is the teacher's (read off its saved space), so both models
     are driven over the same states with the same history; an AI teacher has no
-    saved space, so ``frames`` is used (1 by default). ``half_bev`` hands the
-    student only the BEV's forward half. Each episode is
+    saved space, so ``frames`` is used (1 by default). ``bev_crop`` hands the
+    student only part of the BEV image ("half" its forward half, "quarter" that
+    half cut to its middle columns). Each episode is
     routed between pins dropped on the road network (route_random) so the
     student is labelled on many different routes instead of the one the farthest
     pin always gives; --fixed-route plans every episode to that farthest pin.
@@ -390,7 +391,7 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     """
     import beamng_tech_env  # noqa: F401  (registers the env id)
     import gymnasium as gym
-    from beamng_tech_env.wrappers import BeamsWrapper, HalfBEVWrapper, RouteObsWrapper
+    from beamng_tech_env.wrappers import BeamsWrapper, BEVCropWrapper, RouteObsWrapper
     from stable_baselines3.common.monitor import Monitor
     from stable_baselines3.common.vec_env import DummyVecEnv
 
@@ -413,8 +414,8 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
         env = RouteObsWrapper(env)
     if dest_obs == "beams":
         env = BeamsWrapper(env)
-    if half_bev and dest_obs == "bev":
-        env = HalfBEVWrapper(env)
+    if bev_crop != "full" and dest_obs == "bev":
+        env = BEVCropWrapper(env, bev_crop)
     # the teacher's own history depth: stacking multiplies one axis of every
     # channel by the frame count, so it is readable off its saved space
     if teacher_space is not None:
@@ -452,17 +453,19 @@ def cmd_distill(args) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     dest_obs = _dest_layout(teacher_space, args.dest_obs)
-    half_bev = args.half_bev
-    if half_bev and dest_obs == "beams":
-        print("note: --half-bev has no effect on a beams student: there is no "
-              "BEV image in its observation")
-        half_bev = False
-    if half_bev and teacher_space is not None and "beams" in teacher_space.spaces:
+    bev_crop = ("quarter" if args.quarter_bev
+                else "half" if args.half_bev else "full")
+    if bev_crop != "full" and dest_obs == "beams":
+        print(f"note: --{bev_crop}-bev has no effect on a beams student: there "
+              "is no BEV image in its observation")
+        bev_crop = "full"
+    if bev_crop != "full" and teacher_space is not None \
+            and "beams" in teacher_space.spaces:
         raise SystemExit(
             f"{teacher_path} observes the beams, and distilling into a "
-            "half-BEV student would have to derive those beams from the cut "
-            "image, which loses everything behind the car; distil into beams "
-            "(--dest-obs beams) or leave the student on the whole BEV")
+            f"{bev_crop}-BEV student would have to derive those beams from the "
+            "cut image, which loses everything behind the car; distil into "
+            "beams (--dest-obs beams) or leave the student on the whole BEV")
     env, frames, route_obs = _build_env(
         teacher_space, dest_obs, args.debug_window, log_dir,
         args.distance_cap_kmh, route_random=not args.fixed_route,
@@ -473,7 +476,7 @@ def cmd_distill(args) -> None:
         ai_speed=args.ai_speed,
         ai_aggression=args.ai_aggression,
         route_obs=False if (uses_game_ai and args.no_route_obs) else None,
-        frames=args.frames, half_bev=half_bev)
+        frames=args.frames, bev_crop=bev_crop)
     env_space = env.observation_space
 
     if uses_game_ai:
@@ -566,4 +569,4 @@ def cmd_distill(args) -> None:
               f"{len(episodes)} episodes driven)")
     print(f"continue with: python train.py online "
           f"{online_flags(args.algo, dest_obs == 'beams', route_obs, frames,
-                          half_bev)}")
+                          bev_crop)}")

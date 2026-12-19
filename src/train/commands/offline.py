@@ -24,7 +24,7 @@ from pathlib import Path
 import gymnasium as gym
 import numpy as np
 import torch as th
-from beamng_tech_env.wrappers import beams_space, bev_half_space, obs_to_beams
+from beamng_tech_env.wrappers import beams_space, bev_crop_space, crop_bev, obs_to_beams
 
 from data.dataset import load_dataset, resolve_dataset, split_subdirs
 from train.common import (
@@ -60,13 +60,14 @@ def make_dummy_env(obs_space: gym.spaces.Space, act_space: gym.spaces.Space) -> 
 
 
 def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
-                        half_bev: bool = False):
+                        bev_crop: str = "full"):
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
     mode: "beams" (20 floats, the default) or the raw "bev" image, with every
     step observed as the ``frames`` frames at the growth-rate offsets back from
     it (spaced by the growth rate: 0, 1, 3, 6, 11, 19, ...; 1 = no stacking).
-    ``half_bev`` keeps only the image's forward half, the way the online env's
-    ``--half-bev`` does. ``done``
+    ``bev_crop`` keeps only part of the image ("half" its forward half, "quarter"
+    that half cut to its middle columns) the way the online env's --half-bev and
+    --quarter-bev do. ``done``
     is the terminated flag and each info carries TimeLimit.truncated so SB3
     bootstraps across truncations.
 
@@ -78,12 +79,12 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
 
     float_keys = [k for k in dataset.observation_space.spaces.keys()
                   if k != "bev"]
-    base = bev_half_space(beams_space(dataset.observation_space, use_beams),
-                          half_bev)
+    base = bev_crop_space(beams_space(dataset.observation_space, use_beams),
+                          bev_crop)
     space = stacked_space(base, frames)
-    # the rows the buffer's image keeps: the recorded episodes still carry the
-    # whole grid, so the cut is made as each step is read
-    bev_rows = base.spaces["bev"].shape[1] if "bev" in base.spaces else None
+    # the grid the buffer's image keeps: the recorded episodes usually still carry
+    # the whole BEV, so the cut is made as each step is read
+    bev_grid = base.spaces["bev"].shape[1:] if "bev" in base.spaces else None
     act_space = dataset.action_space
     buffer = DictReplayBuffer(len(dataset), space, act_space, device="cpu")
     for ep in dataset.episodes:
@@ -97,7 +98,9 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
                 obs["beams"] = beams[s]
             else:
                 for key in bev_keys:
-                    obs[key] = np.asarray(ep["obs"][key][s])[..., :bev_rows, :]
+                    image = np.asarray(ep["obs"][key][s])
+                    obs[key] = image if image.shape[-2:] == bev_grid \
+                        else crop_bev(image, bev_crop)
             steps.append(obs)
         for s in range(t):
             # the episode's last step has no successor: SB3's convention is to
@@ -271,7 +274,7 @@ def _save(model, out) -> Path:
 
 
 def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
-                       half_bev: bool = False):
+                       bev_crop: str = "full"):
     """A replay buffer of the held-out split, or None when there is none.
 
     A dataset with no ``train/`` + ``validation/`` subdirectories has nothing
@@ -292,22 +295,23 @@ def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
         return None
     val_dataset = load_dataset(data_dir, split=split)
     return build_replay_buffer(val_dataset, use_beams=use_beams, frames=frames,
-                               half_bev=half_bev)
+                               bev_crop=bev_crop)
 
 
 def cmd_offline(args) -> None:
     args.steps = args.steps or DEFAULT_STEPS[args.algo]
     use_beams = args.beams
     frames = args.frames
-    half_bev = args.half_bev
+    bev_crop = ("quarter" if args.quarter_bev
+                else "half" if args.half_bev else "full")
     dataset, data_dir = load_training_dataset(args)
     # SB3 behavior cloning: the observation is the dataset's channels (the BEV
     # image by default, the 20 beams with --beams), each step seen as the last
     # ``frames`` frames of every channel
     buffer = build_replay_buffer(dataset, use_beams=use_beams, frames=frames,
-                                 half_bev=half_bev)
-    obs_space = stacked_space(bev_half_space(beams_space(dataset.observation_space,
-                                                        use_beams), half_bev),
+                                 bev_crop=bev_crop)
+    obs_space = stacked_space(bev_crop_space(beams_space(dataset.observation_space,
+                                                        use_beams), bev_crop),
                              frames)
-    val_buffer = _validation_buffer(args, data_dir, use_beams, frames, half_bev)
+    val_buffer = _validation_buffer(args, data_dir, use_beams, frames, bev_crop)
     train_bc(args, buffer, obs_space, dataset.action_space, val_buffer)

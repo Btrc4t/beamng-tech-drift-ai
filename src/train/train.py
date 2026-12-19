@@ -37,7 +37,9 @@ consecutive steps, so the same count covers a longer stretch of driving (the
 layout is SB3's stacking, saved in the model, so ``drive`` picks it up by
 itself). ``--half-bev`` cuts the BEV image to its forward half - the top rows,
 the ground the car is heading into - so the policy's image is half as tall while
-the env still renders the whole grid. ``--ai-data`` also
+the env still renders the whole grid. ``--quarter-bev`` cuts that half down to
+its middle columns as well, leaving the 32x32 square straight in front of the
+car. ``--ai-data`` also
 trains on the synthetic AI driving data (``data/ai``, collected with
 ``data.collect --ai``). A split dataset (one split into ``train/`` and
 ``validation/`` by ``data.curate split``) trains on its ``train`` split by
@@ -199,6 +201,15 @@ def main() -> None:
                         "the BEV image, so it does nothing with --beams. The "
                         "layout is stored in the model, so drive/eval read it "
                         "back (default: the full BEV)")
+    p.add_argument("--quarter-bev", action="store_true",
+                   help="observe only the BEV's top-centre quarter: the forward "
+                        "half of the rows, with BEV_N // 4 columns cut off each "
+                        "side, leaving a BEV_HALF x BEV_QUARTER (32x32) image of "
+                        "the ground straight in front of the car. It includes "
+                        "the --half-bev cut, so giving it makes --half-bev "
+                        "redundant. Like --half-bev it only means anything with "
+                        "the BEV image, and the env still computes the whole "
+                        "grid (default: the full BEV)")
     p.add_argument("--distance-cap-kmh", type=float, default=None,
                    help="the speed (kph) beyond which the route-progress reward "
                         "stops growing: one step pays for at most the metres "
@@ -305,6 +316,12 @@ def main() -> None:
                         "(its top BEV_N // 2 rows) as the observation; the "
                         "recorded episodes keep the whole grid and the cut is "
                         "made when the buffer is built (default: the full BEV)")
+    p.add_argument("--quarter-bev", action="store_true",
+                   help="imitate with only the BEV's top-centre quarter (the "
+                        "forward half of the rows, BEV_N // 4 columns off each "
+                        "side) as the observation; it includes the --half-bev "
+                        "cut, and the cut is made when the buffer is built "
+                        "(default: the full BEV)")
     p.add_argument("--frames", type=int, default=1,
                    help="imitate with N frames of every channel as the "
                         "observation, spaced by the growth rate back from each "
@@ -396,6 +413,12 @@ def main() -> None:
                         "observe the image, so a beams teacher distilling into "
                         "a half-BEV student is not possible (default: the full "
                         "BEV)")
+    p.add_argument("--quarter-bev", action="store_true",
+                   help="train the student on only the BEV's top-centre quarter "
+                        "(the forward half of the rows, BEV_N // 4 columns off "
+                        "each side); it includes the --half-bev cut and, like "
+                        "it, needs the student to observe the image (default: "
+                        "the full BEV)")
     p.add_argument("--distance-cap-kmh", type=float, default=None,
                    help="the speed (kph) beyond which the route-progress reward "
                         "stops growing (default 50; 0 removes the cap)")

@@ -167,18 +167,20 @@ def _obs_keys(space):
     (None if it is not a Dict).
 
     The keys identify the layout (the beams vs the BEV image, the route channels
-    or not), and so does the BEV's row count: a checkpoint trained on the BEV's
+    or not), and so does the BEV image's size: a checkpoint trained on the BEV's
     forward half (--half-bev) cannot be resumed into a run observing the whole
-    grid, or the other way round. Two spaces are resume-compatible iff both
-    match.
+    grid, or into one observing only the quarter in front of the car
+    (--quarter-bev), or the other way round. Two spaces are resume-compatible iff
+    both match.
     """
     if space is None:
         return None
     if not hasattr(space, "spaces"):
         return None
     image = space.spaces.get("bev")
-    rows = getattr(image, "shape", (None, None))[1] if image is not None else None
-    return frozenset(space.spaces.keys()), rows
+    grid = getattr(image, "shape", (None, None, None))[1:3] if image is not None \
+        else (None, None)
+    return frozenset(space.spaces.keys()), grid
 
 
 def _model_obs_keys(path):
@@ -238,16 +240,17 @@ def model_obs_space(path):
 
 
 def observation_layout(space, base_space=None):
-    """What an observation space observes, as ``(beams, route_obs, frames, half_bev)``.
+    """What an observation space observes, as ``(beams, route_obs, frames, bev_crop)``.
 
     ``beams`` is True when the layout carries the 20 derived ultrasonic beams
     instead of the LiDAR BEV image, ``route_obs`` when it carries the route
     channels (attack/turn/speed), ``frames`` how many frames it stacks, read off
-    ``base_space`` (the unstacked env space), and ``half_bev`` when the BEV image
-    it carries is only its forward half. A beams-only model has no image channel
-    to compare against, so its frame count falls back to its beam channel's
-    length over the 20 beams. This is what tells a run which flags a saved model
-    needs before the model, and the game, are built.
+    ``base_space`` (the unstacked env space), and ``bev_crop`` how much of the BEV
+    image it carries ("full", "half" or "quarter", see :func:`infer_bev_crop`). A
+    beams-only model has no image channel to compare against, so its frame count
+    falls back to its beam channel's length over the 20 beams. This is what tells
+    a run which flags a saved model needs before the model, and the game, are
+    built.
     """
     keys = set(getattr(space, "spaces", {}))
     frames = infer_frames(space, base_space) if base_space is not None else 1
@@ -256,34 +259,39 @@ def observation_layout(space, base_space=None):
         if shape and shape[0] % N_BEAMS == 0:
             frames = shape[0] // N_BEAMS
     return ("beams" in keys, {"attack", "turn", "speed"} <= keys, frames,
-           infer_half_bev(space, base_space))
+           infer_bev_crop(space, base_space))
 
 
-def infer_half_bev(model_space, base_space=None) -> bool:
-    """Whether a saved model consumes the BEV's forward half (its top rows).
+def infer_bev_crop(model_space, base_space=None) -> str:
+    """How much of the BEV a saved model consumes: "full", "half" or "quarter".
 
-    ``--half-bev`` keeps the image's columns and drops its back rows, so a model
-    trained that way carries a "bev" channel half as tall as the one the env
-    produces and just as wide. With no base space to compare against, the env's
-    own grid (BEV_N rows) is the reference. A layout with no image channel, or
-    one whose rows do not line up with a half grid, reads as the full BEV.
+    ``--half-bev`` keeps the image's columns and drops its back rows, and
+    ``--quarter-bev`` drops those rows plus a quarter of the columns off each
+    side, so a model trained that way carries a "bev" channel smaller than the
+    one the env produces. With no base space to compare against, the env's own
+    grid (BEV_N by BEV_N) is the reference. A layout with no image channel, or an
+    image that is neither of those two cuts, reads as the full BEV.
     """
     image = getattr(model_space, "spaces", {}).get("bev")
     if image is None or len(image.shape) != 3:
-        return False
+        return "full"
     base = getattr(base_space, "spaces", {}).get("bev")
     rows = base.shape[1] if base is not None else BEV_N
-    return image.shape[2] == BEV_N and image.shape[1] * 2 == rows
+    cols = base.shape[2] if base is not None else BEV_N
+    if image.shape[1] * 2 != rows:
+        return "full"
+    return "quarter" if image.shape[2] * 2 == cols else "half"
 
 
 def online_flags(algo: str, use_beams: bool = False, route_obs: bool = True,
-                 frames: int = 1, half_bev: bool = False) -> str:
+                 frames: int = 1, bev_crop: str = "full") -> str:
     """The `online` flags that build a given observation layout.
 
     A model only loads into an env with the observation space it was trained on,
     so this is how a run says "train on this layout": the beams instead of the
     BEV image, no route channels, N stacked frames, and the BEV cut to its
-    forward half."""
+    forward half (--half-bev) or to the quarter in front of the car
+    (--quarter-bev)."""
     flags = f"--algo {algo}"
     if use_beams:
         flags += " --beams"
@@ -291,8 +299,10 @@ def online_flags(algo: str, use_beams: bool = False, route_obs: bool = True,
         flags += " --no-route-obs"
     if frames > 1:
         flags += f" --frames {frames}"
-    if half_bev:
+    if bev_crop == "half":
         flags += " --half-bev"
+    elif bev_crop == "quarter":
+        flags += " --quarter-bev"
     return flags
 
 
@@ -417,7 +427,8 @@ class BevCombinedExtractor(BaseFeaturesExtractor):
 
 def _bev_needs_own_cnn(space) -> bool:
     """True when a Dict observation carries a BEV image SB3's default CNN cannot
-    run: an image shorter than the env's full 64x64 grid (a --half-bev one)."""
+    run: an image shorter than the env's full 64x64 grid (a --half-bev or
+    --quarter-bev one)."""
     image = getattr(space, "spaces", {}).get("bev")
     return bool(is_image_space(image) and image.shape[1] < BEV_N)
 
@@ -427,8 +438,8 @@ def bev_policy_kwargs(space) -> dict:
 
     Empty when there is no BEV image to extract (the beams) or when the image is
     the env's full 64x64 grid, which SB3's own CNN handles; any shorter image -
-    a --half-bev one, stacked frames of it included - gets the extractor sized to
-    its grid instead.
+    a --half-bev or --quarter-bev one, stacked frames of it included - gets the
+    extractor sized to its grid instead.
     """
     return {"features_extractor_class": BevCombinedExtractor} \
         if _bev_needs_own_cnn(space) else {}
