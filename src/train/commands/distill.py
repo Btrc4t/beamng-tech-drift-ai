@@ -368,7 +368,8 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                idle_spawn_chance: float | None = None, ai_mode: str | None = None,
                ai_speed: float | None = None, ai_aggression: float = 0.3,
                route_obs: bool | None = None, frames: int | None = None,
-               half_bev: bool = False, off_road_termination: bool = True):
+               half_bev: bool = False, route_walk: bool = False,
+               off_road_termination: bool = True):
     """The game env in the student's layout - the 20 beams, or the BEV image -
     as a vec env SB3 can consume.
 
@@ -378,7 +379,11 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     student only the BEV's forward half. Each episode is
     routed between pins dropped on the road network (route_random) so the
     student is labelled on many different routes instead of the one the farthest
-    pin always gives; --fixed-route plans every episode to that farthest pin. ``ai_mode`` hands the car
+    pin always gives; --fixed-route plans every episode to that farthest pin.
+    ``route_walk`` builds each episode's route by walking connected road sections
+    from the spawn, turning left or right at every junction and never going
+    straight, until ROUTE_WALK_LENGTH (1800 m) of road is covered, and shows it to
+    the game one section at a time. ``ai_mode`` hands the car
     to the game's built-in AI, which is what makes it the teacher. ``off_road_termination``
     is False when the student is allowed to drive off the road it is meant to
     drive without the episode ending.
@@ -395,6 +400,7 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                    distance_cap_kmh=distance_cap_kmh,
                    route_random=route_random,
                    idle_spawn_chance=idle_spawn_chance,
+                   route_walk=route_walk,
                    off_road_termination=off_road_termination,
                    **({"ai_mode": ai_mode, "ai_speed": ai_speed,
                        "ai_aggression": ai_aggression} if ai_mode else {}))
@@ -461,6 +467,7 @@ def cmd_distill(args) -> None:
         teacher_space, dest_obs, args.debug_window, log_dir,
         args.distance_cap_kmh, route_random=not args.fixed_route,
         idle_spawn_chance=args.idle_spawn_chance,
+        route_walk=args.route_walk,
         off_road_termination=not args.no_off_road_termination,
         ai_mode=args.ai_mode if uses_game_ai else None,
         ai_speed=args.ai_speed,
