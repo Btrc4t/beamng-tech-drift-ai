@@ -230,9 +230,10 @@ def main() -> None:
     p.add_argument("--route-walk", action="store_true",
                    help="build each episode's route by walking connected road "
                         "sections from the spawn, turning left or right at every "
-                        "junction and never going straight, until ROUTE_WALK_LENGTH "
-                        "(1800 m) of road is covered; the game is shown one section "
-                        "at a time, as the car finishes each one")
+                        "junction and going straight on where there is no turn, "
+                        "until ROUTE_WALK_LENGTH (1800 m) of road is covered; the "
+                        "game is shown one section at a time, as the car finishes "
+                        "each one")
     p.add_argument("--no-route-obs", action="store_true",
                    help="don't add the route channels (attack/turn/speed) to "
                         "the observation (they are on by default)")
@@ -355,9 +356,10 @@ def main() -> None:
                         "ending (those steps still pay nothing)")
     p.add_argument("--route-walk", action="store_true",
                    help="drive a walked route: connected road sections from the "
-                        "spawn, turning left or right at every junction and never "
-                        "going straight, until ROUTE_WALK_LENGTH (1800 m) of road "
-                        "is covered, shown in game one section at a time")
+                        "spawn, turning left or right at every junction and going "
+                        "straight on where there is no turn, until ROUTE_WALK_LENGTH "
+                        "(1800 m) of road is covered, shown in game one section at "
+                        "a time")
     p.set_defaults(func=cmd_drive)
 
     p = sub.add_parser("bootstrap",
@@ -433,9 +435,10 @@ def main() -> None:
     p.add_argument("--route-walk", action="store_true",
                    help="build each episode's route by walking connected road "
                         "sections from the spawn, turning left or right at every "
-                        "junction and never going straight, until ROUTE_WALK_LENGTH "
-                        "(1800 m) of road is covered; the game is shown one section "
-                        "at a time, as the car finishes each one")
+                        "junction and going straight on where there is no turn, "
+                        "until ROUTE_WALK_LENGTH (1800 m) of road is covered; the "
+                        "game is shown one section at a time, as the car finishes "
+                        "each one")
     p.add_argument("--fixed-route", action="store_true",
                    help="route every episode to the farthest pin of the road "
                         "network instead of drawing a random goal, so "
