@@ -51,6 +51,7 @@ def cmd_drive(args) -> None:
 
     env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human",
                    off_road_termination=not args.no_off_road_termination,
+                   off_road_mult=args.off_road_mult,
                    route_walk=args.route_walk)
     if use_route_obs:
         env = RouteObsWrapper(env)

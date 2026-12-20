@@ -641,6 +641,9 @@ def cmd_online(args) -> None:
         if args.no_off_road_termination:
             print("--no-off-road-termination is a host-side flag: set it on each "
                   "host_game.py instead")
+        if args.off_road_mult is not None:
+            print("--off-road-mult is a host-side flag: set it on each "
+                  "host_game.py instead")
         if args.route_walk:
             print("--route-walk is a host-side flag: set it on each host_game.py "
                   "instead")
@@ -649,6 +652,7 @@ def cmd_online(args) -> None:
                        distance_cap_kmh=args.distance_cap_kmh,
                        idle_spawn_chance=args.idle_spawn_chance,
                        off_road_termination=not args.no_off_road_termination,
+                       off_road_mult=args.off_road_mult,
                        route_walk=args.route_walk)
         env = _wrap_sub_env(env)
         inner_env = env  # gym.make's wrapper; the callback unwraps it to the raw env

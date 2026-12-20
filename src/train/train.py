@@ -221,6 +221,10 @@ def main() -> None:
                         "respawn pose and starts the next episode on a fresh "
                         "pin of the road network (default 0.05; 0 keeps the "
                         "pose it stopped at)")
+    p.add_argument("--off-road-mult", type=float, default=None,
+                   help="what a step taken off the road the route runs on keeps of "
+                        "its reward: 0 (OFFROAD_REWARD_MULT, the default) pays "
+                        "nothing at all, 1 pays it as if the car were on the road")
     p.add_argument("--no-off-road-termination", action="store_true",
                    help="do not end an episode when the car has been off the road "
                         "it is meant to drive for OFFROAD_TERMINATION_STEPS steps "
@@ -231,9 +235,10 @@ def main() -> None:
                    help="build each episode's route by walking connected road "
                         "sections from the spawn, turning left or right at every "
                         "junction and going straight on where there is no turn, "
-                        "until ROUTE_WALK_LENGTH (1800 m) of road is covered; the "
-                        "game is shown one section at a time, as the car finishes "
-                        "each one")
+                        "skipping the links the graph draws between roads running "
+                        "side by side, until ROUTE_WALK_LENGTH (1800 m) of road is "
+                        "covered; the game is shown the stretch of road ahead of "
+                        "the car, pinned to the sections the walk took")
     p.add_argument("--no-route-obs", action="store_true",
                    help="don't add the route channels (attack/turn/speed) to "
                         "the observation (they are on by default)")
@@ -351,15 +356,20 @@ def main() -> None:
                    help="show a live cv2 debug window (BEV + beams + "
                         "telemetry) on a background thread, so the agent "
                         "loop is not slowed (needs a display)")
+    p.add_argument("--off-road-mult", type=float, default=None,
+                   help="what a step taken off the road the route runs on keeps of "
+                        "its reward (0 pays nothing, 1 pays it like an on-road "
+                        "step)")
     p.add_argument("--no-off-road-termination", action="store_true",
                    help="let the model drive off the road without the episode "
                         "ending (those steps still pay nothing)")
     p.add_argument("--route-walk", action="store_true",
                    help="drive a walked route: connected road sections from the "
                         "spawn, turning left or right at every junction and going "
-                        "straight on where there is no turn, until ROUTE_WALK_LENGTH "
-                        "(1800 m) of road is covered, shown in game one section at "
-                        "a time")
+                        "straight on where there is no turn, skipping the links the "
+                        "graph draws between roads running side by side, until "
+                        "ROUTE_WALK_LENGTH (1800 m) of road is covered, shown in "
+                        "game as the stretch of road ahead of the car")
     p.set_defaults(func=cmd_drive)
 
     p = sub.add_parser("bootstrap",
@@ -428,6 +438,10 @@ def main() -> None:
                    help="chance that an episode cut by the reward floor starts "
                         "the next one on a fresh pin of the road network instead "
                         "of respawning where it stalled (default 0.05)")
+    p.add_argument("--off-road-mult", type=float, default=None,
+                   help="what a step taken off the road the route runs on keeps of "
+                        "its reward (0 pays nothing, 1 pays it like an on-road "
+                        "step)")
     p.add_argument("--no-off-road-termination", action="store_true",
                    help="do not end an episode when the student has been off the "
                         "road it is meant to drive for OFFROAD_TERMINATION_STEPS "
@@ -436,9 +450,10 @@ def main() -> None:
                    help="build each episode's route by walking connected road "
                         "sections from the spawn, turning left or right at every "
                         "junction and going straight on where there is no turn, "
-                        "until ROUTE_WALK_LENGTH (1800 m) of road is covered; the "
-                        "game is shown one section at a time, as the car finishes "
-                        "each one")
+                        "skipping the links the graph draws between roads running "
+                        "side by side, until ROUTE_WALK_LENGTH (1800 m) of road is "
+                        "covered; the game is shown the stretch of road ahead of "
+                        "the car, pinned to the sections the walk took")
     p.add_argument("--fixed-route", action="store_true",
                    help="route every episode to the farthest pin of the road "
                         "network instead of drawing a random goal, so "

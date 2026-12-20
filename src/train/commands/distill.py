@@ -369,7 +369,7 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                ai_speed: float | None = None, ai_aggression: float = 0.3,
                route_obs: bool | None = None, frames: int | None = None,
                bev_crop: str = "full", route_walk: bool = False,
-               off_road_termination: bool = True):
+               off_road_termination: bool = True, off_road_mult: float | None = None):
     """The game env in the student's layout - the 20 beams, or the BEV image -
     as a vec env SB3 can consume.
 
@@ -382,12 +382,13 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     student is labelled on many different routes instead of the one the farthest
     pin always gives; --fixed-route plans every episode to that farthest pin.
     ``route_walk`` builds each episode's route by walking connected road sections
-    from the spawn, turning left or right at every junction and never going
-    straight, until ROUTE_WALK_LENGTH (1800 m) of road is covered, and shows it to
-    the game one section at a time. ``ai_mode`` hands the car
-    to the game's built-in AI, which is what makes it the teacher. ``off_road_termination``
-    is False when the student is allowed to drive off the road it is meant to
-    drive without the episode ending.
+    from the spawn, turning left or right at every junction and carrying straight
+    on where no turn is open, until ROUTE_WALK_LENGTH (1800 m) of road is covered,
+    and shows the game the stretch of road ahead of the car. ``ai_mode`` hands the
+    car to the game's built-in AI, which is what makes it the teacher.
+    ``off_road_termination`` is False when the student is allowed to drive off the
+    road it is meant to drive without the episode ending, and ``off_road_mult`` is
+    what such a step keeps of its reward (0, nothing, by default).
     """
     import beamng_tech_env  # noqa: F401  (registers the env id)
     import gymnasium as gym
@@ -403,6 +404,7 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                    idle_spawn_chance=idle_spawn_chance,
                    route_walk=route_walk,
                    off_road_termination=off_road_termination,
+                   off_road_mult=off_road_mult,
                    **({"ai_mode": ai_mode, "ai_speed": ai_speed,
                        "ai_aggression": ai_aggression} if ai_mode else {}))
     if route_obs is None:
@@ -472,6 +474,7 @@ def cmd_distill(args) -> None:
         idle_spawn_chance=args.idle_spawn_chance,
         route_walk=args.route_walk,
         off_road_termination=not args.no_off_road_termination,
+        off_road_mult=args.off_road_mult,
         ai_mode=args.ai_mode if uses_game_ai else None,
         ai_speed=args.ai_speed,
         ai_aggression=args.ai_aggression,
