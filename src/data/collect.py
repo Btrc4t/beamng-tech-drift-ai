@@ -134,6 +134,11 @@ def _drive(args) -> None:
     import numpy as np
     env = gym.make(args.env, render_mode="human" if args.render else None,
                    human_mode=True, level=args.level)
+    if args.road_3d:
+        # the road as geometry replaces the BEV image in the observation, and
+        # the window draws it in 3D where the top-down BEV used to be
+        from beamng_tech_env.wrappers import Road3DWrapper
+        env = Road3DWrapper(env)
     if args.debug:
         # the display thread gets every frame the driver sees; the step loop
         # only pays for a non-blocking queue put (see debug.py)
@@ -213,9 +218,15 @@ def main(argv=None) -> None:
                              "no replay is recorded - a pure debug/inspection "
                              "mode. The car respawns on crash/timeout; press "
                              "Ctrl+C to stop")
-    parser.add_argument("--debug", action="store_true",
+    parser.add_argument("--debug", "--debug-window", action="store_true",
                         help="show a live cv2 debug window (BEV + beams + road "
                              "centerline + telemetry); used with --drive")
+    parser.add_argument("--road-3d", action="store_true",
+                        help="observe the road the route runs on as geometry (the "
+                             "road3d channel: the route's waypoints, each with its "
+                             "left and right road margin point in the car's frame) "
+                             "instead of the BEV image or the beams; with --debug "
+                             "the window's BEV panel becomes a 3D view of that road")
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--steering-lag", type=int, default=DEFAULT_STEERING_LAG,
                        help="how many recorded steps the steering observation is "
@@ -265,8 +276,12 @@ def main(argv=None) -> None:
                    level=args.level)
     # the route channels (attack/turn/speed) are part of the default
     # observation, so the collected episodes carry them
-    from beamng_tech_env.wrappers import RouteObsWrapper
+    from beamng_tech_env.wrappers import Road3DWrapper, RouteObsWrapper
     env = RouteObsWrapper(env)
+    if args.road_3d:
+        # the episodes carry the road as geometry: the margin points of the road
+        # the route runs on, in the car's frame, in place of the BEV image
+        env = Road3DWrapper(env)
     policy = ("ai" if args.ai
               else ("human" if args.human
                     else (_load_model(args.model, args.algo) if args.model else None)))

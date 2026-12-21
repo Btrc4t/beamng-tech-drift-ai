@@ -254,6 +254,12 @@ def main() -> None:
                    help="show a live cv2 debug window (BEV + beams + "
                         "telemetry) on a background thread, so the agent "
                         "loop is not slowed (needs a display)")
+    p.add_argument("--road-3d", action="store_true",
+                   help="observe the road the route runs on as geometry: the "
+                        "stretch 40 m ahead and 20 m behind the car, as up to "
+                        "40 waypoints each carrying the road's left and right "
+                        "margin point in the car's own frame (adds the road3d "
+                        "observation channel)")
     p.add_argument("--endpoints", type=str, default=None,
                    help="comma-separated host:port list of game hosts to "
                         "train against in parallel (e.g. "
@@ -356,6 +362,11 @@ def main() -> None:
                    help="show a live cv2 debug window (BEV + beams + "
                         "telemetry) on a background thread, so the agent "
                         "loop is not slowed (needs a display)")
+    p.add_argument("--road-3d", action="store_true",
+                   help="observe the road as geometry (the road3d channel: the "
+                        "route's waypoints, each with its left and right margin "
+                        "point in the car's frame), and draw it as a 3D view in "
+                        "the debug window instead of the top-down BEV")
     p.add_argument("--off-road-mult", type=float, default=None,
                    help="what a step taken off the road the route runs on keeps of "
                         "its reward (0 pays nothing, 1 pays it like an on-road "
@@ -494,6 +505,11 @@ def main() -> None:
     p.add_argument("--debug-window", action="store_true",
                    help="show a live cv2 debug window (BEV + beams + telemetry) "
                         "on a background thread (needs a display)")
+    p.add_argument("--road-3d", action="store_true",
+                   help="give the student the road as geometry (the road3d "
+                        "channel: the route's waypoints, each with its left and "
+                        "right margin point in the car's frame), and draw it as a "
+                        "3D view in the debug window instead of the top-down BEV")
     p.set_defaults(func=cmd_distill)
 
     args = parser.parse_args()

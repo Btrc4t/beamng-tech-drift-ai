@@ -284,16 +284,20 @@ def infer_bev_crop(model_space, base_space=None) -> str:
 
 
 def online_flags(algo: str, use_beams: bool = False, route_obs: bool = True,
-                 frames: int = 1, bev_crop: str = "full") -> str:
+                 frames: int = 1, bev_crop: str = "full",
+                 road3d: bool = False) -> str:
     """The `online` flags that build a given observation layout.
 
     A model only loads into an env with the observation space it was trained on,
     so this is how a run says "train on this layout": the beams instead of the
-    BEV image, no route channels, N stacked frames, and the BEV cut to its
+    BEV image, no route channels, N stacked frames, the BEV cut to its
     forward half (--half-bev) or to the quarter in front of the car
-    (--quarter-bev)."""
+    (--quarter-bev), and the road as geometry (--road-3d), which replaces the
+    BEV and the beams altogether."""
     flags = f"--algo {algo}"
-    if use_beams:
+    if road3d:
+        flags += " --road-3d"
+    elif use_beams:
         flags += " --beams"
     if not route_obs:
         flags += " --no-route-obs"

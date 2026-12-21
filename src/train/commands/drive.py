@@ -18,7 +18,7 @@ from pathlib import Path
 import beamng_tech_env  # noqa: F401
 import gymnasium as gym
 import numpy as np
-from beamng_tech_env.wrappers import BeamsWrapper, BEVCropWrapper, RouteObsWrapper
+from beamng_tech_env.wrappers import BeamsWrapper, BEVCropWrapper, Road3DWrapper, RouteObsWrapper
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from train.common import detect_algo, frame_stack, infer_bev_crop, infer_frames, model_obs_space
@@ -40,6 +40,7 @@ def cmd_drive(args) -> None:
         space = algo.load(model_path, verbose=0).observation_space
     use_beams = "beams" in space.spaces
     use_route_obs = "attack" in space.spaces or "speed" in space.spaces
+    use_road3d = "road3d" in space.spaces
     # the frame count the model was trained with: stacking multiplies one axis
     # of every channel by that count, so it is readable off the saved space
     from beamng_tech_env.envs.base import make_observation_space
@@ -59,6 +60,11 @@ def cmd_drive(args) -> None:
         env = BeamsWrapper(env)
     if bev_crop != "full":
         env = BEVCropWrapper(env, bev_crop)
+    if args.road_3d or use_road3d:
+        # the model was trained with the road as geometry, so the env has to hand
+        # it the same channel; --road-3d also turns the window's BEV panel into
+        # the 3D view of that road
+        env = Road3DWrapper(env)
     if args.debug_window:
         # the display thread gets every frame the agent sees; the agent loop
         # only pays for a non-blocking queue put (see debug.py); it wraps the

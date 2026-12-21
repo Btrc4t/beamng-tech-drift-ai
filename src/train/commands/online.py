@@ -38,7 +38,7 @@ from beamng_tech_env.core.constants import (
     pedals_from_action,
     steering_position_from_action,
 )
-from beamng_tech_env.wrappers import BeamsWrapper, BEVCropWrapper, RouteObsWrapper
+from beamng_tech_env.wrappers import BeamsWrapper, BEVCropWrapper, Road3DWrapper, RouteObsWrapper
 from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecEnvWrapper
@@ -510,7 +510,7 @@ def _apply_action_std(model, args) -> None:
 
 
 def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int,
-                       bev_crop: str = "full"):
+                       bev_crop: str = "full", road3d: bool = False):
     """The observation layout an ``--init`` model needs, reconciled with the flags.
 
     SB3 refuses to bind a model to an env whose observation space differs from
@@ -524,11 +524,26 @@ def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int,
     space = model_obs_space(args.init)
     if space is None:
         # the zip carries no readable space: let SB3's own check decide
-        return use_beams, use_route_obs, frames, bev_crop
+        return use_beams, use_route_obs, frames, bev_crop, road3d
     model_beams, model_route, model_frames, model_crop = observation_layout(
         space, make_observation_space())
+    model_road3d = "road3d" in getattr(space, "spaces", {})
     problems = []
 
+    if model_road3d != road3d:
+        if road3d:
+            problems.append("it observes the BEV image, this run observes the "
+                            "road as geometry (--road-3d)")
+        else:
+            road3d = True
+            print(f"{args.init} observes the road as geometry: running with "
+                  "--road-3d")
+    if road3d and use_beams:
+        # the road channel takes the BEV and the beams out of the observation, so
+        # a model built that way has no beams to match against
+        problems.append("it observes the road as geometry, which carries no BEV "
+                        "image or beams, while this run asks for the beams "
+                        "(--beams)")
     if model_beams != use_beams:
         if use_beams:
             problems.append("it observes the BEV image, this run observes the "
@@ -577,9 +592,9 @@ def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int,
             f"{args.init} cannot be loaded into this run: " + "; ".join(problems)
             + "\ntrain it with: train.py online "
             + online_flags(args.algo, model_beams, model_route, model_frames,
-                           model_crop)
+                           model_crop, model_road3d)
         )
-    return use_beams, use_route_obs, frames, bev_crop
+    return use_beams, use_route_obs, frames, bev_crop, road3d
 
 
 def cmd_online(args) -> None:
@@ -602,11 +617,21 @@ def cmd_online(args) -> None:
               "BEV image in the observation, and the beams still sweep the whole "
               "circle")
         bev_crop = "full"
+    use_road3d = getattr(args, "road_3d", False)
+    if use_road3d and (use_beams or bev_crop != "full"):
+        # the road channel replaces the raster: the BEV image and the beams come
+        # out of the observation, so those flags have nothing left to change
+        print("note: --road-3d takes the BEV image and the beams out of the "
+              "observation, so --beams, --half-bev and --quarter-bev have no "
+              "effect")
+        use_beams = False
+        bev_crop = "full"
     if args.init:
         # the env is built before the model loads, so the model's own layout has
         # to be read off its zip first (see _match_init_layout)
-        use_beams, use_route_obs, frames, bev_crop = _match_init_layout(
-            args, use_beams, use_route_obs, frames, bev_crop)
+        use_beams, use_route_obs, frames, bev_crop, use_road3d = \
+            _match_init_layout(args, use_beams, use_route_obs, frames, bev_crop,
+                              use_road3d)
 
     def _wrap_sub_env(env):
         if use_route_obs:
@@ -621,6 +646,10 @@ def cmd_online(args) -> None:
             # only the image the policy reads gets smaller: the env still builds
             # the whole BEV, road-corrected and with the route corridor on it
             env = BEVCropWrapper(env, bev_crop)
+        if use_road3d:
+            # the road the route runs on, as the chain of quads its margin points
+            # make, in the car's own frame; it takes the BEV and the beams out
+            env = Road3DWrapper(env)
         return env
 
     if endpoints is not None:
@@ -647,6 +676,9 @@ def cmd_online(args) -> None:
         if args.route_walk:
             print("--route-walk is a host-side flag: set it on each host_game.py "
                   "instead")
+        if args.road_3d:
+            print("--road-3d is computed where the rig lives: start each "
+                  "host_game.py with --road-3d too, or the channel arrives empty")
     else:
         env = gym.make("beamng_tech_env/BeamNGTech-v0.39", render_mode="human",
                        distance_cap_kmh=args.distance_cap_kmh,

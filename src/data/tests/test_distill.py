@@ -356,7 +356,7 @@ def test_online_init_adapts_to_the_model_layout(tmp_path, tiny_env):
     model.save(path)
 
     assert _match_init_layout(SimpleNamespace(init=str(path), algo="ppo"),
-                             False, True, 1) == (True, True, frames, "full")
+                             False, True, 1) == (True, True, frames, "full", False)
 
     # flags that contradict the model: stop, and say what the model needs
     with pytest.raises(SystemExit) as exc:
@@ -376,4 +376,28 @@ def test_online_init_adapts_to_the_model_layout(tmp_path, tiny_env):
                            True, True, 1)
     assert "--beams" in str(exc.value)
     assert _match_init_layout(SimpleNamespace(init=str(bev_path), algo="ppo"),
-                              False, True, 1) == (False, True, 1, "full")
+                              False, True, 1) == (False, True, 1, "full", False)
+
+
+def test_an_init_model_with_the_road_channel_is_read_as_one(tmp_path, tiny_env):
+    """A checkpoint trained with the road as geometry loads with --road-3d: the
+    run picks the channel up from the model, and asking for the beams alongside
+    it stops with the flags that actually fit."""
+    from types import SimpleNamespace
+
+    from beamng_tech_env.wrappers import Road3DWrapper
+
+    from train.commands.online import _match_init_layout
+    from train.common import online_flags
+
+    model = PPO(PpoPolicy, DummyVecEnv([lambda: Road3DWrapper(tiny_env)]),
+                policy_kwargs={"net_arch": [8]}, verbose=0, device=CPU)
+    path = tmp_path / "road3d.zip"
+    model.save(path)
+    args = SimpleNamespace(init=str(path), algo="ppo")
+
+    assert _match_init_layout(args, False, True, 1) == (False, True, 1, "full", True)
+    with pytest.raises(SystemExit) as exc:
+        _match_init_layout(args, True, True, 1)
+    assert "--road-3d" in str(exc.value)
+    assert "--beams" not in online_flags("ppo", use_beams=True, road3d=True)

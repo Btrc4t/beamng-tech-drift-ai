@@ -213,13 +213,13 @@ def test_an_init_model_teaches_the_run_to_cut(tmp_path):
     # the dummy models carry no route channels, so the run picks up both the
     # missing route and the cut from the checkpoint
     assert _match_init_layout(args(models["half"]), False, False, 1) \
-        == (False, False, 1, "half")
+        == (False, False, 1, "half", False)
     assert _match_init_layout(args(models["quarter"]), False, False, 1) \
-        == (False, False, 1, "quarter")
+        == (False, False, 1, "quarter", False)
     assert _match_init_layout(args(models["quarter"]), False, False, 1,
-                             bev_crop="quarter") == (False, False, 1, "quarter")
+                             bev_crop="quarter") == (False, False, 1, "quarter", False)
     assert _match_init_layout(args(models["full"]), False, False, 1) \
-        == (False, False, 1, "full")
+        == (False, False, 1, "full", False)
     with pytest.raises(SystemExit) as exc:
         _match_init_layout(args(models["full"]), False, False, 1, bev_crop="half")
     assert "--half-bev" in str(exc.value)

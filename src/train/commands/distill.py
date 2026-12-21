@@ -381,7 +381,8 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                ai_speed: float | None = None, ai_aggression: float = 0.3,
                route_obs: bool | None = None, frames: int | None = None,
                bev_crop: str = "full", route_walk: bool = False,
-               off_road_termination: bool = True, off_road_mult: float | None = None):
+               off_road_termination: bool = True, off_road_mult: float | None = None,
+               road3d: bool = False):
     """The game env in the student's layout - the 20 beams, or the BEV image -
     as a vec env SB3 can consume.
 
@@ -404,7 +405,12 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     """
     import beamng_tech_env  # noqa: F401  (registers the env id)
     import gymnasium as gym
-    from beamng_tech_env.wrappers import BeamsWrapper, BEVCropWrapper, RouteObsWrapper
+    from beamng_tech_env.wrappers import (
+        BeamsWrapper,
+        BEVCropWrapper,
+        Road3DWrapper,
+        RouteObsWrapper,
+    )
     from stable_baselines3.common.monitor import Monitor
     from stable_baselines3.common.vec_env import DummyVecEnv
 
@@ -430,6 +436,10 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
         env = BeamsWrapper(env)
     if bev_crop != "full" and dest_obs == "bev":
         env = BEVCropWrapper(env, bev_crop)
+    if road3d:
+        # the road the route runs on, as the chain of quads its margin points
+        # make in the car's frame, and the 3D view in the window
+        env = Road3DWrapper(env)
     # the teacher's own history depth: stacking multiplies one axis of every
     # channel by the frame count, so it is readable off its saved space
     if teacher_space is not None:
@@ -484,7 +494,7 @@ def cmd_distill(args) -> None:
         ai_speed=args.ai_speed,
         ai_aggression=args.ai_aggression,
         route_obs=False if (uses_game_ai and args.no_route_obs) else None,
-        frames=args.frames, bev_crop=bev_crop)
+        frames=args.frames, bev_crop=bev_crop, road3d=args.road_3d)
     env_space = env.observation_space
 
     if uses_game_ai:
@@ -535,7 +545,8 @@ def cmd_distill(args) -> None:
     else:
         teacher_params, student_params = _param_count(teacher), _param_count(student)
         print(f"Distilling {teacher_params} parameters into {student_params}")
-    student_layout = "the beams" if dest_obs == "beams" else "the BEV image"
+    student_layout = ("the road as geometry" if args.road_3d else
+                      ("the beams" if dest_obs == "beams" else "the BEV image"))
     if uses_game_ai:
         print(f"Student observes {student_layout} ({dest_obs}); the game's AI "
               "has no observation of its own, it just drives")
@@ -577,4 +588,4 @@ def cmd_distill(args) -> None:
               f"{len(episodes)} episodes driven)")
     print(f"continue with: python train.py online "
           f"{online_flags(args.algo, dest_obs == 'beams', route_obs, frames,
-                          bev_crop)}")
+                          bev_crop, args.road_3d)}")
