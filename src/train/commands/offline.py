@@ -4,7 +4,10 @@ The observation is the dataset's channels: the env's float channels plus the
 LiDAR BEV image and the route channels (attack/turn/speed) when the dataset
 carries them; ``--beams`` swaps the BEV image for 20 derived ultrasonic beams
 instead, each one the distance to the first raised LiDAR return along its
-bearing. ``--frames N`` feeds the policy N frames of every channel, taken at
+bearing. ``--road-3d`` trades the picture of the road for its geometry: the
+recorded ``road3d`` channel where the episodes carry one, otherwise the road read
+off the corridor painted on their recorded BEV. ``--frames N`` feeds the policy N
+frames of every channel, taken at
 the growth-rate offsets back from each step (0, 1, 2, 3, 5, 8 ...); the
 recorded episodes stay single-frame and the window is built per step, exactly
 as the online stack does it.
@@ -24,7 +27,15 @@ from pathlib import Path
 import gymnasium as gym
 import numpy as np
 import torch as th
-from beamng_tech_env.wrappers import beams_space, bev_crop_space, crop_bev, obs_to_beams, rear_beams
+from beamng_tech_env.wrappers import (
+    beams_space,
+    bev_crop_space,
+    bev_to_road3d,
+    crop_bev,
+    obs_to_beams,
+    rear_beams,
+    road3d_space,
+)
 
 from data.dataset import load_dataset, resolve_dataset, split_subdirs
 from train.common import (
@@ -75,8 +86,21 @@ def _on_road_mask(ep: dict):
     return mask if mask.any() else None
 
 
+def _base_space(dataset, use_beams: bool, bev_crop: str, road3d: bool):
+    """The unstacked observation space a dataset is read through.
+
+    The road-as-geometry layout drops the BEV image and the beams and adds the
+    road's margin points; everything else is the beams or the (possibly cut) BEV.
+    """
+    if road3d:
+        return road3d_space(dataset.observation_space)
+    return bev_crop_space(beams_space(dataset.observation_space, use_beams),
+                          bev_crop)
+
+
 def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
-                        bev_crop: str = "full", on_road_only: bool = False):
+                        bev_crop: str = "full", on_road_only: bool = False,
+                        road3d: bool = False):
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
     mode: "beams" (20 floats, the default) or the raw "bev" image, with every
     step observed as the ``frames`` frames at the growth-rate offsets back from
@@ -88,7 +112,11 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     ground behind the car, so those readings are the only rear awareness the
     policy has. ``on_road_only`` drops the steps recorded off the road the route
     runs on, so the policy is imitated only on the driving the dataset shows on
-    that road. ``done``
+    that road. ``road3d`` hands the policy the road as geometry instead of the
+    picture of it: the recorded ``road3d`` channel when the episode carries one,
+    otherwise the road read off the corridor painted on the recorded BEV (see
+    :func:`bev_to_road3d`), since the raster is the only trace of the route's road
+    an episode collected without the channel kept. ``done``
     is the terminated flag and each info carries TimeLimit.truncated so SB3
     bootstraps across truncations.
 
@@ -98,14 +126,23 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     """
     from stable_baselines3.common.buffers import DictReplayBuffer
 
+    if road3d:
+        # the road channel takes the raster out of the observation outright, so
+        # there is no image to beam off and nothing to cut
+        use_beams, bev_crop = False, "full"
     float_keys = [k for k in dataset.observation_space.spaces.keys()
-                  if k != "bev"]
-    base = bev_crop_space(beams_space(dataset.observation_space, use_beams),
-                          bev_crop)
+                  if k not in ("bev", "road3d")]
+    base = _base_space(dataset, use_beams, bev_crop, road3d)
     space = stacked_space(base, frames)
     # the grid the buffer's image keeps: the recorded episodes usually still carry
     # the whole BEV, so the cut is made as each step is read
     bev_grid = base.spaces["bev"].shape[1:] if "bev" in base.spaces else None
+    if road3d and not any("road3d" in ep["obs"] or "bev" in ep["obs"]
+                          for ep in dataset.episodes):
+        raise SystemExit(
+            "--road-3d needs the road the route runs on, and this dataset has "
+            "neither a recorded road3d channel nor a BEV to read it off"
+        )
     act_space = dataset.action_space
     # which steps of each episode make it into the buffer, decided before the
     # buffer is sized so it holds exactly the transitions the policy trains on
@@ -121,6 +158,12 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
             continue
         beams = obs_to_beams(ep["obs"]) if use_beams else None
         bev_keys = ["bev"] if "bev" in ep["obs"] else []
+        # a dataset collected with --road-3d carries the geometry; one that did not
+        # has only the corridor painted on its BEV to read the road from
+        recorded_road = ep["obs"].get("road3d")
+        derived_road = (bev_to_road3d(ep["obs"]["bev"], ep["obs"].get("drift_angle"),
+                                     ep["obs"].get("airspeed"), ep["obs"].get("gear"))
+                        if road3d and recorded_road is None and bev_keys else None)
         # the cut drops the rows behind the car, so the rear arc of the beams is
         # carried as its own channel, read off the grid as recorded
         rear = None
@@ -139,6 +182,9 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
                         else crop_bev(image, bev_crop)
                 if rear is not None:
                     obs["rear_beams"] = rear[s]
+            if road3d:
+                obs["road3d"] = (recorded_road[s] if recorded_road is not None
+                                else derived_road[s])
             steps.append(obs)
         for i, s in enumerate(keep):
             # the episode's last kept step has no successor among the kept steps:
@@ -316,7 +362,8 @@ def _save(model, out) -> Path:
 
 
 def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
-                       bev_crop: str = "full", on_road_only: bool = False):
+                       bev_crop: str = "full", on_road_only: bool = False,
+                       road3d: bool = False):
     """A replay buffer of the held-out split, or None when there is none.
 
     A dataset with no ``train/`` + ``validation/`` subdirectories has nothing
@@ -337,7 +384,8 @@ def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
         return None
     val_dataset = load_dataset(data_dir, split=split)
     return build_replay_buffer(val_dataset, use_beams=use_beams, frames=frames,
-                               bev_crop=bev_crop, on_road_only=on_road_only)
+                               bev_crop=bev_crop, on_road_only=on_road_only,
+                               road3d=road3d)
 
 
 def cmd_offline(args) -> None:
@@ -346,19 +394,27 @@ def cmd_offline(args) -> None:
     frames = args.frames
     bev_crop = ("quarter" if args.quarter_bev
                 else "half" if args.half_bev else "full")
-    # a beam is cut where its ray leaves the route's road, so off that road the
-    # whole observation reads the edge of it: cloning on the beams by default
-    # imitates only the steps the car was actually driving on that road
-    on_road_only = use_beams and not getattr(args, "no_onroad_filter", False)
+    road3d = getattr(args, "road_3d", False)
+    if road3d and (use_beams or bev_crop != "full"):
+        # the road as geometry replaces the raster channels outright, so there is
+        # no image to beam off and nothing to cut
+        print("note: --road-3d drops the BEV image and the beams, so --beams and "
+            "the BEV cuts have no effect on this run")
+        use_beams, bev_crop = False, "full"
+    # a beam is cut where its ray leaves the route's road, and the road geometry
+    # describes a road the car is not on: either way, cloning by default imitates
+    # only the steps the car was actually driving on that road
+    on_road_only = (use_beams or road3d) \
+        and not getattr(args, "no_onroad_filter", False)
     dataset, data_dir = load_training_dataset(args)
     # SB3 behavior cloning: the observation is the dataset's channels (the BEV
-    # image by default, the 20 beams with --beams), each step seen as the last
-    # ``frames`` frames of every channel
+    # image by default, the 20 beams with --beams, the road's margin points with
+    # --road-3d), each step seen as the last ``frames`` frames of every channel
     buffer = build_replay_buffer(dataset, use_beams=use_beams, frames=frames,
-                                 bev_crop=bev_crop, on_road_only=on_road_only)
-    obs_space = stacked_space(bev_crop_space(beams_space(dataset.observation_space,
-                                                        use_beams), bev_crop),
+                                 bev_crop=bev_crop, on_road_only=on_road_only,
+                                 road3d=road3d)
+    obs_space = stacked_space(_base_space(dataset, use_beams, bev_crop, road3d),
                              frames)
     val_buffer = _validation_buffer(args, data_dir, use_beams, frames, bev_crop,
-                                    on_road_only)
+                                    on_road_only, road3d)
     train_bc(args, buffer, obs_space, dataset.action_space, val_buffer)

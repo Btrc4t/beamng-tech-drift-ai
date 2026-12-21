@@ -69,10 +69,10 @@ cloned onto those labels. The student drives by default, so it is taught the
 states it actually reaches (``--student-mix 0`` makes the teacher drive
 instead). ``--teacher ai`` uses the game's own built-in driver as the teacher:
 no model file, the car is handed to BeamNG's AI and the pedal inputs it applies
-are read back every step as the labels. ``--dest-obs beams|bev`` sets what the
-student observes (default: the teacher's own layout) and the teacher's channels
-are re-derived from it, so a beams-only policy can distil into a convolutional
-student and vice versa. The student lands in ``models/<STUDENT>/`` so ``online``
+are read back every step as the labels. ``--dest-obs beams|bev|road3d`` sets what
+the student observes (default: the teacher's own layout) and the teacher's
+channels are re-derived from it, so a beams-only policy can distil into a
+convolutional student and vice versa. The student lands in ``models/<STUDENT>/`` so ``online``
 can resume from it for RL fine-tuning.
 
     python train.py distill --teacher models/bc/td3/human_steps140000.zip \
@@ -256,10 +256,11 @@ def main() -> None:
                         "loop is not slowed (needs a display)")
     p.add_argument("--road-3d", action="store_true",
                    help="observe the road the route runs on as geometry: the "
-                        "stretch 40 m ahead and 20 m behind the car, as up to "
-                        "40 waypoints each carrying the road's left and right "
-                        "margin point in the car's own frame (adds the road3d "
-                        "observation channel)")
+                        "road within 60 m of the car in every direction, cut "
+                        "back to 15 m behind it and merged where waypoints land "
+                        "less than 5 m apart, as up to 40 waypoints each "
+                        "carrying the road's left and right margin point in the "
+                        "car's own frame (adds the road3d observation channel)")
     p.add_argument("--endpoints", type=str, default=None,
                    help="comma-separated host:port list of game hosts to "
                         "train against in parallel (e.g. "
@@ -324,10 +325,11 @@ def main() -> None:
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
     p.add_argument("--no-onroad-filter", action="store_true",
-                   help="with --beams, also clone the steps recorded off the "
-                        "road the route runs on; by default only the steps the "
-                        "car was on that road are trained on, since a beam is "
-                        "cut where its ray leaves that road")
+                   help="with --beams or --road-3d, also clone the steps recorded "
+                        "off the road the route runs on; by default only the steps "
+                        "the car was on that road are trained on, since a beam is "
+                        "cut where its ray leaves that road and the road geometry "
+                        "describes a road the car is not on")
     p.add_argument("--half-bev", action="store_true",
                    help="imitate with only the forward half of the BEV image "
                         "(its top BEV_N // 2 rows) as the observation; the "
@@ -339,6 +341,14 @@ def main() -> None:
                         "side) as the observation; it includes the --half-bev "
                         "cut, and the cut is made when the buffer is built "
                         "(default: the full BEV)")
+    p.add_argument("--road-3d", action="store_true",
+                   help="imitate on the road as geometry (the road3d channel: "
+                        "the road within 60 m of the car in every direction, cut "
+                        "back to 15 m behind it and merged where waypoints land "
+                        "less than 5 m apart) instead of the BEV image or the "
+                        "beams; a dataset recorded with --road-3d carries it, "
+                        "otherwise it is read off the corridor painted on the "
+                        "recorded BEV")
     p.add_argument("--frames", type=int, default=1,
                    help="imitate with N frames of every channel as the "
                         "observation, spaced by the growth rate back from each "
@@ -427,14 +437,15 @@ def main() -> None:
                    help="student MLP widths, e.g. --arch 32 32 (default: the "
                         "widths the teacher actually has, or 64 64 with "
                         "--teacher ai)")
-    p.add_argument("--dest-obs", choices=["beams", "bev"], default=None,
+    p.add_argument("--dest-obs", choices=["beams", "bev", "road3d"], default=None,
                    help="the observation the student is trained on: the 20 "
-                        "derived ultrasonic beams or the LiDAR BEV image (SB3 "
-                        "runs a CNN over the image). Default: whatever the "
-                        "teacher itself observes. The teacher's own channels are "
-                        "re-derived from the student's layout, so a beams-only "
-                        "teacher can teach a convolutional student and the other "
-                        "way round")
+                        "derived ultrasonic beams, the LiDAR BEV image (SB3 "
+                        "runs a CNN over the image), or the road as geometry "
+                        "(the road3d channel, the same as --road-3d). Default: "
+                        "whatever the teacher itself observes. The teacher's own "
+                        "channels are re-derived from the student's layout, so a "
+                        "beams-only teacher can teach a convolutional student and "
+                        "the other way round")
     p.add_argument("--half-bev", action="store_true",
                    help="train the student on only the forward half of the BEV "
                         "image (its top BEV_N // 2 rows); needs the student to "

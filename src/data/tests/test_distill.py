@@ -254,7 +254,7 @@ def test_a_teacher_needs_a_channel_the_env_has(tiny_env):
 
 def test_dest_layout_defaults_to_the_teacher(tiny_env):
     """--dest-obs says what the student observes; unset means the teacher's."""
-    from beamng_tech_env.wrappers import beams_space
+    from beamng_tech_env.wrappers import Road3DWrapper, beams_space
 
     from train.commands.distill import _dest_layout
     from train.common import stacked_space
@@ -263,10 +263,121 @@ def test_dest_layout_defaults_to_the_teacher(tiny_env):
     assert _dest_layout(beams4, None) == "beams"
     assert _dest_layout(beams4, "bev") == "bev"
     assert _dest_layout(tiny_env.observation_space, None) == "bev"
+    # a teacher that observes the road as geometry is copied into a student that
+    # observes the same thing
+    road_space = Road3DWrapper(tiny_env).observation_space
+    assert _dest_layout(road_space, None) == "road3d"
+    assert _dest_layout(road_space, "bev") == "bev"
+    assert _dest_layout(None, "road3d") == "road3d"
     # the game's own AI has no saved space, so without --dest-obs the student
     # gets the full BEV image
     assert _dest_layout(None, None) == "bev"
     assert _dest_layout(None, "beams") == "beams"
+
+
+def test_a_road_geometry_teacher_cannot_teach_a_beams_student(tiny_env):
+    """The road's margin points come from the road network, so a student without
+    the channel cannot supply what a road-geometry teacher observes: the mismatch
+    is named, not silently re-derived."""
+    from beamng_tech_env.wrappers import BeamsWrapper, Road3DWrapper
+
+    from train.commands.distill import _check_layout_pair, _teacher_view
+
+    road = PPO(PpoPolicy, DummyVecEnv([lambda: Road3DWrapper(tiny_env)]),
+               policy_kwargs={"net_arch": [8]}, verbose=0, device=CPU)
+    matched = _teacher_view(road, Road3DWrapper(tiny_env).observation_space)
+    assert matched is road
+    with pytest.raises(SystemExit) as exc:
+        _teacher_view(road, BeamsWrapper(tiny_env).observation_space)
+    assert "--dest-obs road3d" in str(exc.value)
+    with pytest.raises(SystemExit) as exc:
+        _check_layout_pair(road.observation_space, "beams", "teacher.zip")
+    assert "road3d" in str(exc.value)
+
+    # a beams teacher can be fed from a road-geometry student: its readings are
+    # rebuilt from the road's footprint
+    beams = PPO(PpoPolicy, DummyVecEnv([lambda: BeamsWrapper(tiny_env)]),
+                policy_kwargs={"net_arch": [8]}, verbose=0, device=CPU)
+    _check_layout_pair(beams.observation_space, "road3d", "teacher.zip")
+    # the raster layouts still convert into each other, and so does a like for like
+    _check_layout_pair(beams.observation_space, "bev", "teacher.zip")
+    _check_layout_pair(beams.observation_space, "beams", "teacher.zip")
+    _check_layout_pair(None, "road3d", None)
+    # an image teacher has nothing to read: the margin points carry no LiDAR returns
+    bev = PPO(PpoPolicy, DummyVecEnv([lambda: tiny_env]),
+              policy_kwargs={"net_arch": [8]}, verbose=0, device=CPU)
+    with pytest.raises(SystemExit) as exc:
+        _check_layout_pair(bev.observation_space, "road3d", "teacher.zip")
+    assert "--dest-obs bev" in str(exc.value)
+
+
+def test_a_beams_teacher_reads_a_road_geometry_student(tiny_env):
+    """The beams handed to a beams teacher when the student observes the road as
+    geometry are cut where that road's footprint ends, frame by frame, in the flat
+    layout a stacked beams model expects."""
+    from beamng_tech_env.core.constants import BEAM_ANGLES, LIDAR_MAX_DIST
+    from beamng_tech_env.core.world import RoadSpine
+    from beamng_tech_env.wrappers import (
+        BeamsWrapper,
+        Road3DWrapper,
+        road3d_channel,
+        road3d_to_beams,
+        travel_direction,
+    )
+
+    from train.commands.distill import _beams_of_road3d, _teacher_view, run_distillation
+    from train.common import frame_stack
+
+    frames = 2
+    th.manual_seed(5)
+    np.random.seed(5)
+    teacher = TD3(Td3Policy,
+                  frame_stack(DummyVecEnv([lambda: BeamsWrapper(tiny_env)]), frames),
+                  policy_kwargs={"net_arch": [32]}, verbose=0, device=CPU)
+    env = frame_stack(DummyVecEnv([lambda: Road3DWrapper(tiny_env)]), frames)
+    view = _teacher_view(teacher, env.observation_space)
+
+    xs = list(np.arange(-15.0, 61.0, 5.0))
+    long_road = road3d_channel({"edges": RoadSpine([[x, 0.0, 1.5] for x in xs],
+                                                   [4.0] * len(xs)).margins()})
+    short_road = road3d_channel({
+        "edges": RoadSpine([[-15.0, 0.0, 1.5], [0.0, 0.0, 1.5], [20.0, 0.0, 1.5]],
+                           [4.0, 4.0, 4.0]).margins()})
+    obs = env.observation_space.sample()
+    obs["road3d"] = np.concatenate([long_road, short_road], axis=-1).astype(np.float32)
+    # the car is drifting 48 degrees: the beams' bearings start at the direction it
+    # is travelling, not at the nose the road runs along, so the reading straight
+    # down the nose is the one that runs the length of the road
+    drift = 48.0
+    obs["drift_angle"] = np.full(frames, drift / 180.0, np.float32)
+    obs["airspeed"] = np.full(frames, 0.8, np.float32)  # well above the damping speed
+    obs["gear"] = np.full(frames, 0.25, np.float32)     # 1st gear, not reverse
+    travel = travel_direction(obs)
+    assert travel[1] == pytest.approx(np.sin(np.deg2rad(drift)), rel=1e-6)
+    viewed = view._view(obs)
+    assert set(viewed) == set(teacher.observation_space.spaces)
+    assert viewed["beams"].shape == (frames * N_BEAMS,)
+    np.testing.assert_allclose(viewed["beams"],
+                               np.concatenate([road3d_to_beams(long_road, travel),
+                                              road3d_to_beams(short_road, travel)]),
+                               atol=1e-6)
+    np.testing.assert_allclose(_beams_of_road3d(obs["road3d"], obs), viewed["beams"])
+    angles = np.asarray(BEAM_ANGLES)
+    nose = int(np.argmin(np.abs(angles + drift)))  # the bearing pointing at the nose
+    travel_beam = int(np.argmin(np.abs(angles)))   # the direction of travel
+    # the road runs past the range along the nose, and the beam down the travel
+    # direction is cut at the road's margin 4 m to the side
+    assert viewed["beams"][nose] == pytest.approx(1.0)
+    assert viewed["beams"][travel_beam] == pytest.approx(
+        4.0 / np.sin(np.deg2rad(drift)) / LIDAR_MAX_DIST)
+    # the newer frame's road ends at 20 m, so along the nose it reads that far
+    assert viewed["beams"][N_BEAMS + nose] == pytest.approx(20.0 / LIDAR_MAX_DIST)
+    student = PPO(PpoPolicy, env, policy_kwargs={"net_arch": [16]},
+                  verbose=0, device=CPU)
+    best, episodes = run_distillation(view, student, env, steps=300, train_freq=1,
+                                     batch_size=32, lr=3e-3, memory=300,
+                                     student_mix=1.0, log_every=150, device=CPU, seed=5)
+    assert best is not None and episodes
 
 
 class AiDrivenEnv(gym.Wrapper):

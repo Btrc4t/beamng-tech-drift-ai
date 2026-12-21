@@ -573,6 +573,60 @@ def test_replay_buffer_observes_beams_or_the_bev(tiny_env, tmp_path):
     assert beams.size() == image.size() == len(dataset)
 
 
+def test_offline_can_imitate_on_the_road_as_geometry(tmp_path):
+    """--road-3d trades the picture of the road for its margin points: an episode
+    that recorded the geometry is read straight off it, one that did not has the
+    road read off the corridor painted on its recorded BEV."""
+    import pickle
+
+    from beamng_tech_env.core.constants import BEV_CORRIDOR_MAX, BEV_N
+    from beamng_tech_env.envs.base import make_action_space, make_observation_space
+    from beamng_tech_env.wrappers import road3d_space
+
+    from train.commands.offline import build_replay_buffer
+
+    space, act = make_observation_space(), make_action_space()
+    n = 8
+    bev = np.zeros((n, 1, BEV_N, BEV_N), np.uint8)
+    # a road painted down the middle of every row of the grid
+    bev[:, 0, :BEV_N - 8, BEV_N // 2 - 3:BEV_N // 2 + 3] = BEV_CORRIDOR_MAX
+    kwargs = {f"obs_{key}": np.zeros((n,) + value.shape, value.dtype)
+              for key, value in space.spaces.items()}
+    kwargs["obs_bev"] = bev
+    on_road = np.array([1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0], np.float32)
+    kwargs["obs_on_road"] = on_road
+    kwargs["action"] = np.tile(np.arange(n, dtype=np.float32) / n, (act.shape[0], 1)).T
+    kwargs["reward"] = np.ones(n, dtype=np.float32)
+    kwargs["terminated"] = np.zeros(n, dtype=bool)
+    kwargs["truncated"] = np.zeros(n, dtype=bool)
+    kwargs["space_obs"] = np.frombuffer(pickle.dumps(space), np.uint8)
+    kwargs["space_act"] = np.frombuffer(pickle.dumps(act), np.uint8)
+    kwargs["env_meta"] = np.frombuffer(pickle.dumps({}), np.uint8)
+    np.savez(tmp_path / "episode_000000.npz", **kwargs)
+
+    buffer = build_replay_buffer(load_dataset(tmp_path), road3d=True)
+    assert "road3d" in buffer.observation_space.spaces
+    assert "bev" not in buffer.observation_space.spaces
+    assert buffer.size() == n
+    # the painted corridor is enough to fill the channel with real margin points
+    assert np.abs(buffer.observations["road3d"][0]).sum() > 0
+
+    # an episode that recorded the geometry is read off it, not off the raster
+    shape = road3d_space(space).spaces["road3d"].shape
+    road = np.linspace(0.1, 0.9, int(np.prod(shape)), dtype=np.float32).reshape(shape)
+    kwargs["obs_road3d"] = np.tile(road, (n,) + (1,) * len(shape))
+    np.savez(tmp_path / "episode_000001.npz", **kwargs)
+    buffer = build_replay_buffer(load_dataset(tmp_path), road3d=True)
+    assert buffer.size() == 2 * n
+    assert np.allclose(buffer.observations["road3d"][n], road)
+
+    # the road channel is cloned on the road the route runs on, the same filter the
+    # beams use
+    filtered = build_replay_buffer(load_dataset(tmp_path), road3d=True,
+                                   on_road_only=True)
+    assert filtered.size() == int(on_road.sum()) * 2
+
+
 def test_cloning_on_beams_uses_only_the_on_road_steps(tmp_path):
     """The beams are cut where their ray leaves the route's road, so a step off
     that road carries a degenerate observation: by default a beams run clones

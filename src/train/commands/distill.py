@@ -31,9 +31,10 @@ drives by itself. ``--student-mix 0`` lets the teacher drive instead, which is
 just imitation of the teacher's trajectories. With ``--teacher ai`` the game's
 AI is always at the wheel, so the student never drives and the mix is ignored.
 
-Each model observes through one of the env's two layouts: the LiDAR BEV image
-plus the route channels (the one SB3 runs a CNN over), or the 20 derived
-ultrasonic beams. ``--dest-obs beams`` / ``--dest-obs bev`` picks the student's
+Each model observes through one of the env's layouts: the LiDAR BEV image plus
+the route channels (the one SB3 runs a CNN over), the 20 derived ultrasonic
+beams, or the road as geometry. ``--dest-obs beams`` / ``--dest-obs bev`` /
+``--dest-obs road3d`` picks the student's
 (default: the teacher's own layout, so an ordinary distillation keeps the same
 observation). The teacher's layout is read from its zip and the observation is
 re-expressed for it - a beams-only teacher gets the beams derived from the BEV
@@ -52,7 +53,7 @@ from pathlib import Path
 import numpy as np
 import torch as th
 from beamng_tech_env.core.constants import N_BEAMS, N_REAR_BEAMS, REAR_BEAMS
-from beamng_tech_env.wrappers import bev_to_beams
+from beamng_tech_env.wrappers import bev_to_beams, road3d_to_beams, travel_direction
 from stable_baselines3.common.buffers import DictReplayBuffer
 from stable_baselines3.common.logger import configure
 
@@ -309,6 +310,24 @@ def _beams_of_stack(bev, rear=None) -> np.ndarray:
     return beams.reshape(-1).astype(np.float32)
 
 
+def _beams_of_road3d(channel, observation=None) -> np.ndarray:
+    """The beams of a frame-stacked road3d observation, flat like a beams model wants.
+
+    The stacked road3d channel carries its frames along the last axis, three
+    numbers per waypoint each, so it is split back into frames, each frame's beams
+    are read off the road's footprint, and the readings are laid out oldest frame
+    first - the order SB3's VecFrameStack puts the frames of a stacked beams
+    channel in. The bearings start at the direction the car is travelling, exactly
+    as they do for the beams the env measures off the LiDAR, so ``observation``
+    supplies the drift angle that turns the car's nose into that direction.
+    """
+    pts = np.asarray(channel)
+    frames = max(pts.shape[-1] // 3, 1)
+    travel = travel_direction(observation) if observation is not None else None
+    return np.concatenate([road3d_to_beams(pts[..., 3 * i:3 * i + 3], travel)
+                           for i in range(frames)]).astype(np.float32)
+
+
 class _TeacherView:
     """The teacher, fed the observation in the layout it was trained on.
 
@@ -323,11 +342,20 @@ class _TeacherView:
     def __init__(self, model, env_space):
         self.model = model
         self.space = model.observation_space
-        missing = set(self.space.spaces) - set(env_space.spaces) - {"beams"}
+        # the beams are rebuilt from the BEV image, or from the road's footprint
+        # when the student carries the road as geometry; the rear arc only comes
+        # off an image
+        derivable = {"beams"} if "road3d" in env_space.spaces else set()
+        if "bev" in env_space.spaces:
+            derivable |= {"beams", "rear_beams"}
+        missing = set(self.space.spaces) - set(env_space.spaces) - derivable
         if missing:
+            hint = ("--dest-obs road3d" if "road3d" in missing
+                    else "--dest-obs beams or --dest-obs bev")
             raise SystemExit(
-                f"the teacher observes {sorted(missing)} but the env produces "
-                "none of them; use --dest-obs bev so the env keeps the BEV image"
+                f"the teacher observes {sorted(missing)} but the student's "
+                f"observation carries none of them and nothing they can be "
+                f"rebuilt from; match the layouts with {hint}"
             )
 
     def _view(self, observation):
@@ -340,6 +368,8 @@ class _TeacherView:
             elif key == "beams" and "bev" in observation:
                 viewed[key] = _beams_of_stack(observation["bev"],
                                             observation.get("rear_beams"))
+            elif key == "beams" and "road3d" in observation:
+                viewed[key] = _beams_of_road3d(observation["road3d"], observation)
         return viewed
 
     def predict(self, observation, state=None, episode_start=None,
@@ -351,6 +381,36 @@ class _TeacherView:
         return getattr(self.model, name)
 
 
+def _check_layout_pair(teacher_space, dest_obs: str, teacher_path) -> None:
+    """Stop a distillation whose teacher cannot be fed from the student's layout.
+
+    Channels are interchangeable where one can be rebuilt from the other: the beams
+    come off the BEV image the env already builds, and off the road's footprint
+    when the student carries the road as geometry. The BEV image itself is a height
+    map of what the LiDAR saw, which neither a beam reading nor a chain of margin
+    points can give back.
+    """
+    if teacher_space is None:
+        return
+    teacher_layout = _layout_name(teacher_space)
+    if teacher_layout == dest_obs:
+        return
+    if dest_obs == "road3d" and "bev" in teacher_space.spaces:
+        raise SystemExit(
+            f"{teacher_path} observes the BEV image, and a road-geometry student "
+            "has no image to hand it: the margin points say where the road is, not "
+            "what the LiDAR returned. Train the teacher on beams (--beams), whose "
+            "readings can be taken off the road's footprint, or distil into a "
+            "student that keeps the image with --dest-obs bev."
+        )
+    if teacher_layout == "road3d":
+        raise SystemExit(
+            f"{teacher_path} observes the road as geometry, but this run trains "
+            f"the student on {dest_obs}: the margin points cannot be derived from "
+            "a BEV picture or a beam reading, so teach with --dest-obs road3d"
+        )
+
+
 def _teacher_view(model, env_space):
     """The teacher as the distillation loop should see it: the model itself when
     it already observes exactly what the env produces, otherwise an adapter."""
@@ -359,20 +419,31 @@ def _teacher_view(model, env_space):
     return _TeacherView(model, env_space)
 
 
+def _layout_name(space) -> str:
+    """The observation layout a space is: "road3d", "beams" or "bev"."""
+    spaces = getattr(space, "spaces", {})
+    if "road3d" in spaces:
+        return "road3d"
+    return "beams" if "beams" in spaces else "bev"
+
+
 def _dest_layout(teacher_space, dest_obs: str | None) -> str:
-    """Which observation the student is trained on: "beams" or "bev".
+    """Which observation the student is trained on: "beams", "bev" or "road3d".
 
     Unspecified means the teacher's own layout, so a plain distillation copies a
     model into a smaller one of the same shape; naming it explicitly is how a
     beams-only teacher trains a convolutional student, or the other way round. A
-    teacher with no saved space at all (the game's built-in AI) has no layout of
-    its own, so the BEV image is used unless it is named.
+    teacher that observes the road as geometry can only be copied into a student
+    that observes it the same way, since those margin points come from the road
+    network rather than from anything a beam or a BEV pixel shows. A teacher with
+    no saved space at all (the game's built-in AI) has no layout of its own, so
+    the BEV image is used unless it is named.
     """
-    if dest_obs is None:
-        if teacher_space is None:
-            return "bev"
-        return "beams" if "beams" in teacher_space.spaces else "bev"
-    return dest_obs
+    if dest_obs is not None:
+        return dest_obs
+    if teacher_space is None:
+        return "bev"
+    return _layout_name(teacher_space)
 
 
 def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
@@ -477,12 +548,28 @@ def cmd_distill(args) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     dest_obs = _dest_layout(teacher_space, args.dest_obs)
+    road3d = args.road_3d or dest_obs == "road3d"
+    if args.road_3d and dest_obs != "road3d":
+        # the road channel takes the raster out of the observation outright, so a
+        # --road-3d student cannot be a beams or BEV one at the same time
+        print(f"note: --road-3d replaces --dest-obs {dest_obs}: the student "
+              "observes the road as geometry")
+        dest_obs = "road3d"
+    _check_layout_pair(teacher_space, dest_obs, teacher_path)
     bev_crop = ("quarter" if args.quarter_bev
                 else "half" if args.half_bev else "full")
-    if bev_crop != "full" and dest_obs == "beams":
-        print(f"note: --{bev_crop}-bev has no effect on a beams student: there "
-              "is no BEV image in its observation")
+    if bev_crop != "full" and dest_obs in ("beams", "road3d"):
+        print(f"note: --{bev_crop}-bev has no effect on a {dest_obs} student: "
+              "there is no BEV image in its observation")
         bev_crop = "full"
+    if args.init:
+        init_space = model_obs_space(args.init)
+        if init_space is not None and _layout_name(init_space) != dest_obs:
+            raise SystemExit(
+                f"{args.init} observes {_layout_name(init_space)}, but this run "
+                f"trains a student on {dest_obs}: pass --dest-obs "
+                f"{_layout_name(init_space)} or leave --init out"
+            )
     env, frames, route_obs = _build_env(
         teacher_space, dest_obs, args.debug_window, log_dir,
         args.distance_cap_kmh, route_random=not args.fixed_route,
@@ -494,7 +581,7 @@ def cmd_distill(args) -> None:
         ai_speed=args.ai_speed,
         ai_aggression=args.ai_aggression,
         route_obs=False if (uses_game_ai and args.no_route_obs) else None,
-        frames=args.frames, bev_crop=bev_crop, road3d=args.road_3d)
+        frames=args.frames, bev_crop=bev_crop, road3d=road3d)
     env_space = env.observation_space
 
     if uses_game_ai:
@@ -545,18 +632,24 @@ def cmd_distill(args) -> None:
     else:
         teacher_params, student_params = _param_count(teacher), _param_count(student)
         print(f"Distilling {teacher_params} parameters into {student_params}")
-    student_layout = ("the road as geometry" if args.road_3d else
-                      ("the beams" if dest_obs == "beams" else "the BEV image"))
+    student_layout = {"road3d": "the road as geometry",
+                      "beams": "the beams",
+                      "bev": "the BEV image"}[dest_obs]
     if uses_game_ai:
         print(f"Student observes {student_layout} ({dest_obs}); the game's AI "
               "has no observation of its own, it just drives")
     else:
-        teacher_layout = "beams" if "beams" in teacher_space.spaces else "BEV image"
+        teacher_layout = _layout_name(teacher_space)
         print(f"Student observes {student_layout} ({dest_obs}), the teacher "
               f"{teacher_layout}")
         if teacher_layout != dest_obs:
-            print("The teacher's channels are re-derived from the student's "
-                  "observation, so its labels stay valid")
+            if teacher_layout == "beams" and dest_obs == "road3d":
+                print("The teacher's beams are read off the road's footprint, so "
+                      "its labels follow the road rather than whatever stands "
+                      "beside it")
+            else:
+                print("The teacher's channels are re-derived from the student's "
+                      "observation, so its labels stay valid")
 
     out = Path(args.out) if args.out else models_dir / "last_model.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -588,4 +681,4 @@ def cmd_distill(args) -> None:
               f"{len(episodes)} episodes driven)")
     print(f"continue with: python train.py online "
           f"{online_flags(args.algo, dest_obs == 'beams', route_obs, frames,
-                          bev_crop, args.road_3d)}")
+                          bev_crop, road3d)}")
