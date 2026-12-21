@@ -10,7 +10,7 @@ not resumed into a run observing a different one.
 """
 import numpy as np
 import pytest
-from beamng_tech_env.core.constants import BEV_HALF, BEV_N, BEV_QUARTER, BEV_SIDE_CUT
+from beamng_tech_env.core.constants import BEV_HALF, BEV_N, BEV_QUARTER, BEV_SIDE_CUT, N_REAR_BEAMS
 from beamng_tech_env.envs.base import make_action_space, make_observation_space
 from beamng_tech_env.wrappers import (
     BeamsWrapper,
@@ -61,7 +61,10 @@ def test_the_wrapper_and_the_space_agree():
         assert env.observation_space.spaces["bev"].shape == shape
         assert obs["bev"].shape == shape
         assert env.observation_space.spaces["bev"].dtype == np.uint8
-        assert set(env.observation_space.spaces) == set(make_observation_space().spaces)
+        # the cut drops the rows behind the car, so it gains the rear arc of the
+        # beams to make up for them
+        assert set(env.observation_space.spaces) == set(
+            make_observation_space().spaces) | {"rear_beams"}
 
 
 def test_beams_are_never_cut():
@@ -86,6 +89,14 @@ def test_offline_buffer_observes_the_cut_grids(tiny_env, tmp_path):
     assert half.observations["bev"].shape[-2:] == (BEV_HALF, BEV_N)
     assert quarter.observations["bev"].shape[-2:] == (BEV_HALF, BEV_QUARTER)
     assert full.observations["bev"].shape[-2:] == (BEV_N, BEV_N)
+    # the cut steps carry the rear arc of the beams, read off the whole recorded
+    # grid, and are normalized like the beams themselves
+    assert half.observations["rear_beams"].shape[-1] == N_REAR_BEAMS
+    rear = half.observations["rear_beams"]
+    assert np.all((0.0 <= rear) & (rear <= 1.0))
+    assert "rear_beams" not in full.observations
+    np.testing.assert_array_equal(half.observations["rear_beams"],
+                                  quarter.observations["rear_beams"])
     # the recorded episode keeps the whole grid: only the buffer sees the cut
     assert dataset.observation_space.spaces["bev"].shape == (1, BEV_N, BEV_N)
     # the quarter is the half with its sides gone, not a different set of rows

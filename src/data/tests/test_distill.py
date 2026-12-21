@@ -187,6 +187,57 @@ def test_beams_teacher_distils_into_a_cnn_student(tiny_env):
     assert episodes
 
 
+def test_a_beams_teacher_labels_a_cut_bev_student(tiny_env):
+    """A teacher that only reads beams can label a student cut to part of the
+    BEV: the beams of the ground the cut kept come off the image the student
+    sees, and the rear arc off the rear-beam channel the cut carries."""
+    from beamng_tech_env.core.constants import BEV_HALF, N_REAR_BEAMS, REAR_BEAMS
+    from beamng_tech_env.wrappers import BeamsWrapper, HalfBEVWrapper, bev_to_beams
+
+    from train.commands.distill import _teacher_view
+    from train.common import bev_policy_kwargs, frame_stack
+
+    frames = 2
+    th.manual_seed(11)
+    np.random.seed(11)
+
+    teacher = TD3(Td3Policy,
+                  frame_stack(DummyVecEnv([lambda: BeamsWrapper(tiny_env)]), frames),
+                  policy_kwargs={"net_arch": [32]}, verbose=0, device=CPU)
+    env = frame_stack(DummyVecEnv([lambda: HalfBEVWrapper(tiny_env)]), frames)
+    assert env.observation_space.spaces["bev"].shape == (frames, BEV_HALF, BEV_N)
+    assert env.observation_space.spaces["rear_beams"].shape == (frames * N_REAR_BEAMS,)
+
+    view = _teacher_view(teacher, env.observation_space)
+    obs = env.observation_space.sample()
+    viewed = view._view(obs)
+    assert set(viewed) == set(teacher.observation_space.spaces)
+    front = [i for i in range(N_BEAMS) if i not in set(REAR_BEAMS)]
+    for f in range(frames):
+        beams = viewed["beams"][f * N_BEAMS:(f + 1) * N_BEAMS]
+        np.testing.assert_allclose(beams[REAR_BEAMS],
+                                   obs["rear_beams"][f * N_REAR_BEAMS:
+                                                    (f + 1) * N_REAR_BEAMS], atol=1e-6)
+        np.testing.assert_allclose(beams[front],
+                                   bev_to_beams(obs["bev"][f])[front], atol=1e-6)
+
+    # a padding frame the stack has no history for carries no beams at all
+    padded = dict(obs, bev=np.zeros((frames, BEV_HALF, BEV_N), np.uint8),
+                  rear_beams=np.zeros((frames * N_REAR_BEAMS,), np.float32))
+    padded["bev"][-1] = obs["bev"][-1]
+    padded["rear_beams"][-N_REAR_BEAMS:] = obs["rear_beams"][-N_REAR_BEAMS:]
+    beams = view._view(padded)["beams"]
+    assert np.all(beams[:N_BEAMS * (frames - 1)] == 0.0)
+
+    student = PPO(PpoPolicy, env, policy_kwargs=bev_policy_kwargs(env.observation_space),
+                  verbose=0, device=CPU)
+    best, episodes = run_distillation(view, student, env, steps=300, train_freq=1,
+                                      batch_size=32, lr=3e-3, memory=300,
+                                      student_mix=1.0, log_every=150, device=CPU,
+                                      seed=11)
+    assert best is not None and episodes
+
+
 def test_a_teacher_needs_a_channel_the_env_has(tiny_env):
     """A BEV teacher cannot be run on a beams-only env: the image is gone."""
     from beamng_tech_env.wrappers import BeamsWrapper

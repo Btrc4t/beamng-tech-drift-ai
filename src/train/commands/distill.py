@@ -37,9 +37,10 @@ ultrasonic beams. ``--dest-obs beams`` / ``--dest-obs bev`` picks the student's
 (default: the teacher's own layout, so an ordinary distillation keeps the same
 observation). The teacher's layout is read from its zip and the observation is
 re-expressed for it - a beams-only teacher gets the beams derived from the BEV
-the student is looking at. The labels are actions, so a beams-only teacher can
-distil into a convolutional student that never saw the beams, and the other way
-round.
+the student is looking at, and for a student cut to part of the BEV the beams of
+the rear arc come from the rear-beam channel the cut keeps. The labels are
+actions, so a beams-only teacher can distil into a convolutional student that
+never saw the beams, and the other way round.
 
 The student is saved under
 ``models/<STUDENT_ALGO>/<run>/`` like any online run, so ``train.py online
@@ -50,7 +51,7 @@ from pathlib import Path
 
 import numpy as np
 import torch as th
-from beamng_tech_env.core.constants import BEV_N, N_BEAMS
+from beamng_tech_env.core.constants import N_BEAMS, N_REAR_BEAMS, REAR_BEAMS
 from beamng_tech_env.wrappers import bev_to_beams
 from stable_baselines3.common.buffers import DictReplayBuffer
 from stable_baselines3.common.logger import configure
@@ -281,18 +282,28 @@ def run_distillation(teacher, student, env, *, steps: int, train_freq: int,
     return best_rmse, episodes
 
 
-def _beams_of_stack(bev) -> np.ndarray:
-    """The beams of a frame-stacked BEV, in the shape a beams model expects.
+def _beams_of_stack(bev, rear=None) -> np.ndarray:
+    """The beams of a frame-stacked observation, in the shape a beams model expects.
 
-    Every frame of the stacked image (frames, BEV_N, BEV_N) gives its own 20
-    beams, concatenated oldest frame first - the same order SB3's VecFrameStack
-    puts the frames of a stacked beams channel in. A frame that is all zeros is
-    padding (the start of an episode, where the stack has no history yet), and
-    SB3 pads those with zeros, so their beams are 0 rather than the "nothing in
-    range" value an empty grid would otherwise give.
+    Every frame of the stacked image gives its own 20 beams, concatenated oldest
+    frame first - the same order SB3's VecFrameStack puts the frames of a stacked
+    beams channel in. A frame that is all zeros is padding (the start of an
+    episode, where the stack has no history yet), and SB3 pads those with zeros,
+    so their beams are 0 rather than the "nothing in range" value an empty grid
+    would otherwise give.
+
+    ``rear``: the rear-beam channel of a student cut to part of the BEV (see
+    :class:`BEVCropWrapper`), frame by frame like the image. The cut image keeps
+    no ground behind the car, so the beams of the rear arc are taken from that
+    channel instead of from the image; the front beams are still read off the
+    part of the grid the student is given.
     """
-    frames = np.asarray(bev).reshape(-1, BEV_N, BEV_N)
+    frames = np.asarray(bev)
+    frames = frames.reshape(-1, *frames.shape[-2:])
     beams = np.asarray(bev_to_beams(frames)).reshape(-1, N_BEAMS)
+    if rear is not None:
+        rear = np.asarray(rear).reshape(-1, N_REAR_BEAMS)
+        beams[:, REAR_BEAMS] = rear
     if frames.shape[0] > 1:
         beams[~frames.any(axis=(-1, -2))] = 0.0
     return beams.reshape(-1).astype(np.float32)
@@ -327,7 +338,8 @@ class _TeacherView:
             if key in observation:
                 viewed[key] = observation[key]
             elif key == "beams" and "bev" in observation:
-                viewed[key] = _beams_of_stack(observation["bev"])
+                viewed[key] = _beams_of_stack(observation["bev"],
+                                            observation.get("rear_beams"))
         return viewed
 
     def predict(self, observation, state=None, episode_start=None,
@@ -461,13 +473,6 @@ def cmd_distill(args) -> None:
         print(f"note: --{bev_crop}-bev has no effect on a beams student: there "
               "is no BEV image in its observation")
         bev_crop = "full"
-    if bev_crop != "full" and teacher_space is not None \
-            and "beams" in teacher_space.spaces:
-        raise SystemExit(
-            f"{teacher_path} observes the beams, and distilling into a "
-            f"{bev_crop}-BEV student would have to derive those beams from the "
-            "cut image, which loses everything behind the car; distil into "
-            "beams (--dest-obs beams) or leave the student on the whole BEV")
     env, frames, route_obs = _build_env(
         teacher_space, dest_obs, args.debug_window, log_dir,
         args.distance_cap_kmh, route_random=not args.fixed_route,

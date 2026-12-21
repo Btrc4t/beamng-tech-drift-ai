@@ -24,7 +24,7 @@ from pathlib import Path
 import gymnasium as gym
 import numpy as np
 import torch as th
-from beamng_tech_env.wrappers import beams_space, bev_crop_space, crop_bev, obs_to_beams
+from beamng_tech_env.wrappers import beams_space, bev_crop_space, crop_bev, obs_to_beams, rear_beams
 
 from data.dataset import load_dataset, resolve_dataset, split_subdirs
 from train.common import (
@@ -67,7 +67,10 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     it (spaced by the growth rate: 0, 1, 3, 6, 11, 19, ...; 1 = no stacking).
     ``bev_crop`` keeps only part of the image ("half" its forward half, "quarter"
     that half cut to its middle columns) the way the online env's --half-bev and
-    --quarter-bev do. ``done``
+    --quarter-bev do, and with it every step also carries the five beams pointing
+    behind the car, measured on the whole recorded grid: the cut image keeps no
+    ground behind the car, so those readings are the only rear awareness the
+    policy has. ``done``
     is the terminated flag and each info carries TimeLimit.truncated so SB3
     bootstraps across truncations.
 
@@ -91,6 +94,12 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
         t = len(ep["reward"])
         beams = obs_to_beams(ep["obs"]) if use_beams else None
         bev_keys = ["bev"] if "bev" in ep["obs"] else []
+        # the cut drops the rows behind the car, so the rear arc of the beams is
+        # carried as its own channel, read off the grid as recorded
+        rear = None
+        if not use_beams and bev_crop != "full" and bev_keys \
+                and "rear_beams" not in ep["obs"]:
+            rear = rear_beams(ep["obs"]["bev"])
         steps = []
         for s in range(t):
             obs = {k: ep["obs"][k][s] for k in float_keys}
@@ -101,6 +110,8 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
                     image = np.asarray(ep["obs"][key][s])
                     obs[key] = image if image.shape[-2:] == bev_grid \
                         else crop_bev(image, bev_crop)
+                if rear is not None:
+                    obs["rear_beams"] = rear[s]
             steps.append(obs)
         for s in range(t):
             # the episode's last step has no successor: SB3's convention is to
