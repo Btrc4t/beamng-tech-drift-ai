@@ -323,6 +323,11 @@ def main() -> None:
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
+    p.add_argument("--no-onroad-filter", action="store_true",
+                   help="with --beams, also clone the steps recorded off the "
+                        "road the route runs on; by default only the steps the "
+                        "car was on that road are trained on, since a beam is "
+                        "cut where its ray leaves that road")
     p.add_argument("--half-bev", action="store_true",
                    help="imitate with only the forward half of the BEV image "
                         "(its top BEV_N // 2 rows) as the observation; the "

@@ -135,6 +135,7 @@ TD3's actor ends in a tanh squashed into the action bounds, so the critic can pu
 Trains on a recorded dataset with no game: behavior cloning for PPO/TD3.  
 `offline` logs `nll`, `entropy`, and `rmse` (mean-action error in normalized action units) for the cloning models, saves on interrupt, and resumes with `--init`.  
 `--data` accepts the data root (`data`), which resolves to the [`data/human`](https://huggingface.co/datasets/daringeyes/beamng-tech-drift) submodule, or a dataset folder. A `<data>/synthetic` folder, if present, is included automatically (disable with `--no-synthetic`).  
+With `--beams`, only the steps recorded on the road the route runs on are cloned: a beam is cut where its ray leaves that road, so off it the whole observation reads the edge of the road and the action recorded there is not driving the policy should imitate. The dataset's own `on_road` channel is the test, the same one the reward's off-road penalty uses; `--no-onroad-filter` keeps every step, and episodes that carry no road channel at all (a run with no route) are kept whole. The held-out validation split is filtered the same way, so the reported val loss and RMSE measure the same distribution the policy trained on.  
 ```bash
 # behavior cloning, PPO or TD3 (no game needed)
 # - PPO

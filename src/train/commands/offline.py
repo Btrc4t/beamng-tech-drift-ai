@@ -59,8 +59,24 @@ def make_dummy_env(obs_space: gym.spaces.Space, act_space: gym.spaces.Space) -> 
     return _Dummy()
 
 
+def _on_road_mask(ep: dict):
+    """Which steps of an episode were on the road the route runs on, or None.
+
+    The recorded `on_road` channel is the same test the reward's off-road penalty
+    uses, so the filter keeps the steps the car was actually driving on the road
+    and drops the ones where it was off it. An episode with no such channel, or
+    with one that reads zero everywhere, has nothing to filter on - that is what a
+    run with no route records - and is kept whole rather than emptied.
+    """
+    channel = ep["obs"].get("on_road")
+    if channel is None:
+        return None
+    mask = np.asarray(channel, dtype=float).reshape(-1) > 0.5
+    return mask if mask.any() else None
+
+
 def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
-                        bev_crop: str = "full"):
+                        bev_crop: str = "full", on_road_only: bool = False):
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
     mode: "beams" (20 floats, the default) or the raw "bev" image, with every
     step observed as the ``frames`` frames at the growth-rate offsets back from
@@ -70,7 +86,9 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     --quarter-bev do, and with it every step also carries the five beams pointing
     behind the car, measured on the whole recorded grid: the cut image keeps no
     ground behind the car, so those readings are the only rear awareness the
-    policy has. ``done``
+    policy has. ``on_road_only`` drops the steps recorded off the road the route
+    runs on, so the policy is imitated only on the driving the dataset shows on
+    that road. ``done``
     is the terminated flag and each info carries TimeLimit.truncated so SB3
     bootstraps across truncations.
 
@@ -89,9 +107,18 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     # the whole BEV, so the cut is made as each step is read
     bev_grid = base.spaces["bev"].shape[1:] if "bev" in base.spaces else None
     act_space = dataset.action_space
-    buffer = DictReplayBuffer(len(dataset), space, act_space, device="cpu")
+    # which steps of each episode make it into the buffer, decided before the
+    # buffer is sized so it holds exactly the transitions the policy trains on
+    live = []
     for ep in dataset.episodes:
-        t = len(ep["reward"])
+        mask = _on_road_mask(ep) if on_road_only else None
+        live.append([s for s in range(len(ep["reward"]))
+                     if mask is None or mask[s]])
+    total = sum(len(keep) for keep in live)
+    buffer = DictReplayBuffer(max(total, 1), space, act_space, device="cpu")
+    for ep, keep in zip(dataset.episodes, live):
+        if not keep:
+            continue
         beams = obs_to_beams(ep["obs"]) if use_beams else None
         bev_keys = ["bev"] if "bev" in ep["obs"] else []
         # the cut drops the rows behind the car, so the rear arc of the beams is
@@ -101,7 +128,7 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
                 and "rear_beams" not in ep["obs"]:
             rear = rear_beams(ep["obs"]["bev"])
         steps = []
-        for s in range(t):
+        for s in keep:
             obs = {k: ep["obs"][k][s] for k in float_keys}
             if use_beams:
                 obs["beams"] = beams[s]
@@ -113,11 +140,11 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
                 if rear is not None:
                     obs["rear_beams"] = rear[s]
             steps.append(obs)
-        for s in range(t):
-            # the episode's last step has no successor: SB3's convention is to
-            # repeat the terminal observation
-            obs = stack_window(steps, s, frames, base)
-            next_obs = stack_window(steps, min(s + 1, t - 1), frames, base)
+        for i, s in enumerate(keep):
+            # the episode's last kept step has no successor among the kept steps:
+            # SB3's convention is to repeat the terminal observation
+            obs = stack_window(steps, i, frames, base)
+            next_obs = stack_window(steps, min(i + 1, len(steps) - 1), frames, base)
             buffer.add(
                 obs=obs,
                 next_obs=next_obs,
@@ -127,6 +154,10 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
                 infos=[{"TimeLimit.truncated": bool(ep["truncated"][s])}],
             )
     buffer.full = True
+    if on_road_only:
+        print(f"[bc] on-road filter: {total} of {len(dataset)} recorded steps "
+              "are on the road the route runs on, and those are what the policy "
+              "is cloned on")
     return buffer
 
 
@@ -285,7 +316,7 @@ def _save(model, out) -> Path:
 
 
 def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
-                       bev_crop: str = "full"):
+                       bev_crop: str = "full", on_road_only: bool = False):
     """A replay buffer of the held-out split, or None when there is none.
 
     A dataset with no ``train/`` + ``validation/`` subdirectories has nothing
@@ -306,7 +337,7 @@ def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
         return None
     val_dataset = load_dataset(data_dir, split=split)
     return build_replay_buffer(val_dataset, use_beams=use_beams, frames=frames,
-                               bev_crop=bev_crop)
+                               bev_crop=bev_crop, on_road_only=on_road_only)
 
 
 def cmd_offline(args) -> None:
@@ -315,14 +346,19 @@ def cmd_offline(args) -> None:
     frames = args.frames
     bev_crop = ("quarter" if args.quarter_bev
                 else "half" if args.half_bev else "full")
+    # a beam is cut where its ray leaves the route's road, so off that road the
+    # whole observation reads the edge of it: cloning on the beams by default
+    # imitates only the steps the car was actually driving on that road
+    on_road_only = use_beams and not getattr(args, "no_onroad_filter", False)
     dataset, data_dir = load_training_dataset(args)
     # SB3 behavior cloning: the observation is the dataset's channels (the BEV
     # image by default, the 20 beams with --beams), each step seen as the last
     # ``frames`` frames of every channel
     buffer = build_replay_buffer(dataset, use_beams=use_beams, frames=frames,
-                                 bev_crop=bev_crop)
+                                 bev_crop=bev_crop, on_road_only=on_road_only)
     obs_space = stacked_space(bev_crop_space(beams_space(dataset.observation_space,
                                                         use_beams), bev_crop),
                              frames)
-    val_buffer = _validation_buffer(args, data_dir, use_beams, frames, bev_crop)
+    val_buffer = _validation_buffer(args, data_dir, use_beams, frames, bev_crop,
+                                    on_road_only)
     train_bc(args, buffer, obs_space, dataset.action_space, val_buffer)
