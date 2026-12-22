@@ -264,8 +264,9 @@ def main() -> None:
                         "loop is not slowed (needs a display)")
     p.add_argument("--road-3d", action="store_true",
                    help="observe the road the route runs on as geometry: the "
-                        "route sampled every 5 m of route around the car, 12 "
-                        "waypoints in front of it and 3 behind it, the front side "
+                        "route sampled on a ladder of metres around the car - the "
+                        "line through the car, then 1, 2, 4, 7, 12, 20, 33 and 54 m "
+                        "ahead of it and 1, 2 and 4 m behind, the front side "
                         "starting with the cross-section the road makes through the "
                         "middle of the car's base, each waypoint carrying the road's "
                         "left and right margin point in the car's own frame (adds "
@@ -356,8 +357,9 @@ def main() -> None:
                         "(default: the full BEV)")
     p.add_argument("--road-3d", action="store_true",
                    help="imitate on the road as geometry (the road_front and "
-                        "road_back channels: the route sampled every 5 m, 12 "
-                        "waypoints in front of the car and 3 behind it) instead of "
+                        "road_back channels: the route sampled on the ladder of "
+                        "metres around the car, 1 to 54 m ahead and 1 to 4 m "
+                        "behind it) instead of "
                         "the BEV image or the beams; a dataset recorded with "
                         "--road-3d carries it, otherwise it is read off the corridor "
                         "painted on the recorded BEV")
@@ -391,8 +393,9 @@ def main() -> None:
                         "loop is not slowed (needs a display)")
     p.add_argument("--road-3d", action="store_true",
                    help="observe the road as geometry (the road_front and "
-                        "road_back channels: the route sampled every 5 m, each "
-                        "waypoint with its left and right margin point in the "
+                        "road_back channels: the route sampled on the ladder of "
+                        "metres around the car, each line with its left and right "
+                        "margin point in the "
                         "car's frame), and draw it as a 3D view in the debug window "
                         "instead of the top-down BEV")
     p.add_argument("--lidar-beams", action="store_true",
@@ -544,8 +547,9 @@ def main() -> None:
                         "on a background thread (needs a display)")
     p.add_argument("--road-3d", action="store_true",
                    help="give the student the road as geometry (the road_front and "
-                        "road_back channels: the route sampled every 5 m, each "
-                        "waypoint with its left and right margin point in the car's "
+                        "road_back channels: the route sampled on the ladder of "
+                        "metres around the car, each line with its left and right "
+                        "margin point in the car's "
                         "frame), and draw it as a 3D view in the debug window "
                         "instead of the top-down BEV")
     p.set_defaults(func=cmd_distill)

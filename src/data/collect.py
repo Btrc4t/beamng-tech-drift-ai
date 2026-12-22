@@ -224,7 +224,8 @@ def main(argv=None) -> None:
     parser.add_argument("--road-3d", action="store_true",
                         help="observe the road the route runs on as geometry (the "
                              "road_front and road_back channels: the route sampled "
-                             "every 5 m, each waypoint with its left and right road "
+                             "on the ladder of metres around the car, each line with its "
+                             "left and right road "
                              "margin point in the car's frame) instead of the BEV "
                              "image or the beams; with --debug the window's BEV "
                              "panel becomes a 3D view of that road")
