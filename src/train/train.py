@@ -192,6 +192,14 @@ def main() -> None:
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
+    p.add_argument("--lidar-beams", action="store_true",
+                   help="with --beams, read the beams off the LiDAR BEV raster "
+                        "instead of off the road: by default a beam reports how "
+                        "far its bearing runs along the road the route is on "
+                        "before leaving it, which reads the same whatever else "
+                        "the observation carries; this flag brings back the older "
+                        "reading, the distance to the first LiDAR return, cut at "
+                        "the edge of the road (default: the road's own beams)")
     p.add_argument("--half-bev", action="store_true",
                    help="observe only the forward half of the BEV image (its "
                         "top BEV_N // 2 rows, the ground the car is heading "
@@ -325,6 +333,10 @@ def main() -> None:
     p.add_argument("--beams", action="store_true",
                    help="observe the 20 derived ultrasonic beams instead of "
                         "the LiDAR BEV image (the BEV is the default)")
+    p.add_argument("--lidar-beams", action="store_true",
+                   help="with --beams, read the beams off the recorded LiDAR BEV "
+                        "raster instead of off the road the route runs on "
+                        "(default: the road's own beams)")
     p.add_argument("--no-onroad-filter", action="store_true",
                    help="with --beams or --road-3d, also clone the steps recorded "
                         "off the road the route runs on; by default only the steps "
@@ -383,6 +395,10 @@ def main() -> None:
                         "waypoint with its left and right margin point in the "
                         "car's frame), and draw it as a 3D view in the debug window "
                         "instead of the top-down BEV")
+    p.add_argument("--lidar-beams", action="store_true",
+                   help="read the beams of a beams model off the LiDAR BEV raster "
+                        "instead of off the road's margin points (default: the "
+                        "road's own beams)")
     p.add_argument("--off-road-mult", type=float, default=None,
                    help="what a step taken off the road the route runs on keeps of "
                         "its reward (0 pays nothing, 1 pays it like an on-road "
@@ -426,6 +442,10 @@ def main() -> None:
     p.add_argument("--no-route-obs", action="store_true",
                    help="with --teacher ai: leave the route channels out of the "
                         "student's observation (they are included by default)")
+    p.add_argument("--lidar-beams", action="store_true",
+                   help="read the beams of either side off the LiDAR BEV raster "
+                        "instead of off the road the route runs on (default: the "
+                        "road's own beams)")
     p.add_argument("--frames", type=int, default=1,
                    help="frames of history the student sees per step, sampled "
                         "at the growth-rate offsets (a saved teacher's own "

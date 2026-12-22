@@ -130,12 +130,12 @@ def test_beams_teacher_distils_into_a_cnn_student(tiny_env):
     """A teacher that never saw the BEV image can train a student that reads it.
 
     The env is built in the student's layout (the stacked BEV image), the
-    teacher's own channels are re-derived from it - its 20 beams come from the
-    same frames the student looks at - and SB3 runs a CNN over the image key, so
-    a beams-only TD3 distils into a convolutional PPO student, both on the
-    teacher's four frames.
+    teacher's own channels are re-derived from it - its 20 beams are read off the
+    road painted on the same frames the student looks at - and SB3 runs a CNN over
+    the image key, so a beams-only TD3 distils into a convolutional PPO student,
+    both on the teacher's four frames.
     """
-    from beamng_tech_env.wrappers import BeamsWrapper, bev_to_beams
+    from beamng_tech_env.wrappers import BeamsWrapper, bev_to_beams, bev_to_road, road_beams_of
 
     from train.commands.distill import _teacher_view
     from train.common import frame_stack
@@ -165,8 +165,18 @@ def test_beams_teacher_distils_into_a_cnn_student(tiny_env):
     obs = env.observation_space.sample()
     viewed = view._view(obs)
     assert set(viewed) == set(teacher_space.spaces)
-    expected = np.concatenate([bev_to_beams(obs["bev"][i]) for i in range(frames)])
+    road = bev_to_road(obs["bev"], obs.get("drift_angle"), obs.get("airspeed"),
+                       obs.get("gear"))
+    expected = np.asarray(road_beams_of(road)).reshape(-1)
     np.testing.assert_allclose(viewed["beams"], expected, atol=1e-6)
+    # with --lidar-beams the same teacher is fed the older reading, the first
+    # LiDAR return along each ray of the image the student is given
+    raster = _teacher_view(teacher, env.observation_space,
+                           lidar_beams=True)._view(obs)
+    np.testing.assert_allclose(
+        raster["beams"],
+        np.concatenate([bev_to_beams(obs["bev"][i]) for i in range(frames)]),
+        atol=1e-6)
 
     # a frame the stack has no history for is zero-filled, and its beams are 0
     # too, matching how a stacked beams channel is padded
@@ -175,6 +185,16 @@ def test_beams_teacher_distils_into_a_cnn_student(tiny_env):
     beams = view._view(padded)["beams"]
     assert np.all(beams[:N_BEAMS * (frames - 1)] == 0.0)
     np.testing.assert_allclose(beams[N_BEAMS * (frames - 1):],
+                               np.asarray(road_beams_of(bev_to_road(
+                                   obs["bev"][-1],
+                                   np.asarray(obs["drift_angle"])[-1],
+                                   np.asarray(obs["airspeed"])[-1],
+                                   np.asarray(obs["gear"])[-1]))), atol=1e-6)
+    # the opt-in reading pads the same way and still comes off the frame itself
+    raster = _teacher_view(teacher, env.observation_space,
+                           lidar_beams=True)._view(padded)["beams"]
+    assert np.all(raster[:N_BEAMS * (frames - 1)] == 0.0)
+    np.testing.assert_allclose(raster[N_BEAMS * (frames - 1):],
                                bev_to_beams(obs["bev"][-1]), atol=1e-6)
 
     before = _agreement(view, student, env)
@@ -189,8 +209,10 @@ def test_beams_teacher_distils_into_a_cnn_student(tiny_env):
 
 def test_a_beams_teacher_labels_a_cut_bev_student(tiny_env):
     """A teacher that only reads beams can label a student cut to part of the
-    BEV: the beams of the ground the cut kept come off the image the student
-    sees, and the rear arc off the rear-beam channel the cut carries."""
+    BEV: with --lidar-beams the readings of the ground the cut kept come off the
+    image the student sees and the rear arc off the rear-beam channel the cut
+    carries; by default the front beams read the road painted on those frames and
+    the rear arc still comes off that channel."""
     from beamng_tech_env.core.constants import BEV_HALF, N_REAR_BEAMS, REAR_BEAMS
     from beamng_tech_env.wrappers import BeamsWrapper, HalfBEVWrapper, bev_to_beams
 
@@ -208,7 +230,7 @@ def test_a_beams_teacher_labels_a_cut_bev_student(tiny_env):
     assert env.observation_space.spaces["bev"].shape == (frames, BEV_HALF, BEV_N)
     assert env.observation_space.spaces["rear_beams"].shape == (frames * N_REAR_BEAMS,)
 
-    view = _teacher_view(teacher, env.observation_space)
+    view = _teacher_view(teacher, env.observation_space, lidar_beams=True)
     obs = env.observation_space.sample()
     viewed = view._view(obs)
     assert set(viewed) == set(teacher.observation_space.spaces)
@@ -228,6 +250,16 @@ def test_a_beams_teacher_labels_a_cut_bev_student(tiny_env):
     padded["rear_beams"][-N_REAR_BEAMS:] = obs["rear_beams"][-N_REAR_BEAMS:]
     beams = view._view(padded)["beams"]
     assert np.all(beams[:N_BEAMS * (frames - 1)] == 0.0)
+
+    # the road-reading default takes the rear arc from the same channel and still
+    # gives an empty padding frame nothing
+    geometry = _teacher_view(teacher, env.observation_space)
+    for f in range(frames):
+        road = geometry._view(obs)["beams"][f * N_BEAMS:(f + 1) * N_BEAMS]
+        np.testing.assert_allclose(road[REAR_BEAMS],
+                                   obs["rear_beams"][f * N_REAR_BEAMS:
+                                                    (f + 1) * N_REAR_BEAMS], atol=1e-6)
+    assert np.all(geometry._view(padded)["beams"][:N_BEAMS * (frames - 1)] == 0.0)
 
     student = PPO(PpoPolicy, env, policy_kwargs=bev_policy_kwargs(env.observation_space),
                   verbose=0, device=CPU)
@@ -499,8 +531,9 @@ def test_online_init_adapts_to_the_model_layout(tmp_path, tiny_env):
 
 def test_an_init_model_with_the_road_channel_is_read_as_one(tmp_path, tiny_env):
     """A checkpoint trained with the road as geometry loads with --road-3d: the
-    run picks the channel up from the model, and asking for the beams alongside
-    it stops with the flags that actually fit."""
+    run picks the channel up from the model, and asking for beams the model never
+    had stops with the flags that actually fit. Those flags can carry the beams
+    alongside the road, since a beam now reads the road rather than the image."""
     from types import SimpleNamespace
 
     from beamng_tech_env.wrappers import Road3DWrapper
@@ -518,4 +551,6 @@ def test_an_init_model_with_the_road_channel_is_read_as_one(tmp_path, tiny_env):
     with pytest.raises(SystemExit) as exc:
         _match_init_layout(args, True, True, 1)
     assert "--road-3d" in str(exc.value)
-    assert "--beams" not in online_flags("ppo", use_beams=True, road3d=True)
+    assert "--beams" in online_flags("ppo", use_beams=True, road3d=True)
+    assert "--lidar-beams" in online_flags("ppo", use_beams=True, road3d=True,
+                                           lidar_beams=True)

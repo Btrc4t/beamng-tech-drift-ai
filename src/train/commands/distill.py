@@ -53,7 +53,13 @@ from pathlib import Path
 import numpy as np
 import torch as th
 from beamng_tech_env.core.constants import N_BEAMS, N_REAR_BEAMS, REAR_BEAMS
-from beamng_tech_env.wrappers import bev_to_beams, road_to_beams, travel_direction
+from beamng_tech_env.wrappers import (
+    bev_to_beams,
+    bev_to_road,
+    road_beams_of,
+    road_to_beams,
+    travel_direction,
+)
 from stable_baselines3.common.buffers import DictReplayBuffer
 from stable_baselines3.common.logger import configure
 
@@ -310,6 +316,28 @@ def _beams_of_stack(bev, rear=None) -> np.ndarray:
     return beams.reshape(-1).astype(np.float32)
 
 
+def _beams_of_observation(observation) -> np.ndarray:
+    """The beams of a frame-stacked observation, flat like a beams model wants.
+
+    They are read off the road the route runs on: the corridor the env paints on
+    each frame's BEV is that road, so its footprint gives the distance at which
+    every bearing leaves it. A student cut to part of the BEV keeps the rear arc of
+    the beams as its own channel (see BEVCropWrapper), so those readings are taken
+    from it rather than off the cropped grid. A frame the stack has no history for
+    carries no image at all, and gets no beams, exactly as the raster reading does.
+    """
+    image = np.asarray(observation["bev"])
+    frames = image.reshape(-1, image.shape[-2], image.shape[-1])
+    road = bev_to_road(observation["bev"], observation.get("drift_angle"),
+                       observation.get("airspeed"), observation.get("gear"))
+    beams = np.asarray(road_beams_of(road)).reshape(-1, N_BEAMS)
+    rear = observation.get("rear_beams")
+    if rear is not None:
+        beams[:, REAR_BEAMS] = np.asarray(rear).reshape(-1, N_REAR_BEAMS)
+    beams[~frames.any(axis=(-1, -2))] = 0.0
+    return beams.reshape(-1).astype(np.float32)
+
+
 def _beams_of_road(observation) -> np.ndarray:
     """The beams of a frame-stacked road observation, flat like a beams model wants.
 
@@ -342,12 +370,13 @@ class _TeacherView:
     states a convolutional student drives.
     """
 
-    def __init__(self, model, env_space):
+    def __init__(self, model, env_space, lidar_beams: bool = False):
         self.model = model
         self.space = model.observation_space
-        # the beams are rebuilt from the BEV image, or from the road's footprint
-        # when the student carries the road as geometry; the rear arc only comes
-        # off an image
+        self.lidar_beams = bool(lidar_beams)
+        # the beams are rebuilt from the road the student is driving on, or from
+        # the BEV image when --lidar-beams asks for the LiDAR reading; the rear
+        # arc of a cut image only comes off that image
         derivable = {"beams"} if "road_front" in env_space.spaces else set()
         if "bev" in env_space.spaces:
             derivable |= {"beams", "rear_beams"}
@@ -369,8 +398,10 @@ class _TeacherView:
             if key in observation:
                 viewed[key] = observation[key]
             elif key == "beams" and "bev" in observation:
-                viewed[key] = _beams_of_stack(observation["bev"],
-                                            observation.get("rear_beams"))
+                viewed[key] = (_beams_of_stack(observation["bev"],
+                                             observation.get("rear_beams"))
+                               if self.lidar_beams
+                               else _beams_of_observation(observation))
             elif key == "beams" and "road_front" in observation:
                 viewed[key] = _beams_of_road(observation)
         return viewed
@@ -414,12 +445,12 @@ def _check_layout_pair(teacher_space, dest_obs: str, teacher_path) -> None:
         )
 
 
-def _teacher_view(model, env_space):
+def _teacher_view(model, env_space, lidar_beams: bool = False):
     """The teacher as the distillation loop should see it: the model itself when
     it already observes exactly what the env produces, otherwise an adapter."""
     if set(model.observation_space.spaces) == set(env_space.spaces):
         return model
-    return _TeacherView(model, env_space)
+    return _TeacherView(model, env_space, lidar_beams)
 
 
 def _layout_name(space) -> str:
@@ -456,7 +487,7 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
                route_obs: bool | None = None, frames: int | None = None,
                bev_crop: str = "full", route_walk: bool = False,
                off_road_termination: bool = True, off_road_mult: float | None = None,
-               road3d: bool = False):
+               road3d: bool = False, lidar_beams: bool = False):
     """The game env in the student's layout - the 20 beams, or the BEV image -
     as a vec env SB3 can consume.
 
@@ -507,9 +538,9 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     if route_obs:
         env = RouteObsWrapper(env)
     if dest_obs == "beams":
-        env = BeamsWrapper(env)
+        env = BeamsWrapper(env, lidar=lidar_beams)
     if bev_crop != "full" and dest_obs == "bev":
-        env = BEVCropWrapper(env, bev_crop)
+        env = BEVCropWrapper(env, bev_crop, lidar=lidar_beams)
     if road3d:
         # the road the route runs on, as the chain of quads its margin points
         # make in the car's frame, and the 3D view in the window
@@ -552,6 +583,12 @@ def cmd_distill(args) -> None:
 
     dest_obs = _dest_layout(teacher_space, args.dest_obs)
     road3d = args.road_3d or dest_obs == "road3d"
+    lidar_beams = bool(args.lidar_beams) and not road3d
+    if road3d and args.lidar_beams:
+        # the road as geometry means no LiDAR picture is built at all, so the
+        # opt-in reading has nothing to measure
+        print("note: --road-3d builds no LiDAR picture, so --lidar-beams has "
+              "nothing to read: the beams come off the road's margin points")
     if args.road_3d and dest_obs != "road3d":
         # the road channel takes the raster out of the observation outright, so a
         # --road-3d student cannot be a beams or BEV one at the same time
@@ -584,7 +621,8 @@ def cmd_distill(args) -> None:
         ai_speed=args.ai_speed,
         ai_aggression=args.ai_aggression,
         route_obs=False if (uses_game_ai and args.no_route_obs) else None,
-        frames=args.frames, bev_crop=bev_crop, road3d=road3d)
+        frames=args.frames, bev_crop=bev_crop, road3d=road3d,
+        lidar_beams=lidar_beams)
     env_space = env.observation_space
 
     if uses_game_ai:
@@ -601,7 +639,7 @@ def cmd_distill(args) -> None:
         # from the one saved in its zip, so a teacher observing a different
         # layout is loaded without an env and re-expressed by _teacher_view
         teacher = teacher_model.load(teacher_path, verbose=0, device=args.device)
-        teacher = _teacher_view(teacher, env_space)
+        teacher = _teacher_view(teacher, env_space, lidar_beams)
     student_model, student_policy = ALGOS[args.algo]
     arch = args.arch or (_mlp_widths(teacher) if not uses_game_ai
                          else DEFAULT_DISTILL_ARCH)

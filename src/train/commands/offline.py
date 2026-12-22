@@ -27,13 +27,13 @@ from pathlib import Path
 import gymnasium as gym
 import numpy as np
 import torch as th
+from beamng_tech_env.core.constants import REAR_BEAMS
 from beamng_tech_env.wrappers import (
     beams_space,
     bev_crop_space,
     bev_to_road,
     crop_bev,
     obs_to_beams,
-    rear_beams,
     road_space,
 )
 
@@ -89,18 +89,20 @@ def _on_road_mask(ep: dict):
 def _base_space(dataset, use_beams: bool, bev_crop: str, road3d: bool):
     """The unstacked observation space a dataset is read through.
 
-    The road-as-geometry layout drops the BEV image and the beams and adds the
-    road's margin points; everything else is the beams or the (possibly cut) BEV.
+    The road-as-geometry layout drops the BEV image and adds the road's margin
+    points; the beams can ride along with it, since they are read off the road's
+    own margin points rather than off the image. Everything else is the beams or
+    the (possibly cut) BEV.
     """
     if road3d:
-        return road_space(dataset.observation_space)
+        return beams_space(road_space(dataset.observation_space), use_beams)
     return bev_crop_space(beams_space(dataset.observation_space, use_beams),
                           bev_crop)
 
 
 def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
                         bev_crop: str = "full", on_road_only: bool = False,
-                        road3d: bool = False):
+                        road3d: bool = False, lidar_beams: bool = False):
     """An SB3 DictReplayBuffer from a dataset, in the requested observation
     mode: "beams" (20 floats, the default) or the raw "bev" image, with every
     step observed as the ``frames`` frames at the growth-rate offsets back from
@@ -110,7 +112,10 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     --quarter-bev do, and with it every step also carries the five beams pointing
     behind the car, measured on the whole recorded grid: the cut image keeps no
     ground behind the car, so those readings are the only rear awareness the
-    policy has. ``on_road_only`` drops the steps recorded off the road the route
+    policy has. Both read the road the route runs on by default, the corridor the
+    env painted on the recorded BEV being that road; ``lidar_beams`` reads them off
+    the LiDAR returns instead, the way the beams did before the road was carried as
+    geometry. ``on_road_only`` drops the steps recorded off the road the route
     runs on, so the policy is imitated only on the driving the dataset shows on
     that road. ``road3d`` hands the policy the road as geometry instead of the
     picture of it: the recorded ``road_front``/``road_back`` channels when the
@@ -127,9 +132,9 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     from stable_baselines3.common.buffers import DictReplayBuffer
 
     if road3d:
-        # the road channel takes the raster out of the observation outright, so
-        # there is no image to beam off and nothing to cut
-        use_beams, bev_crop = False, "full"
+        # the road channel takes the BEV image out of the observation outright,
+        # so there is no image left to cut; the beams stay, read off the road
+        bev_crop = "full"
     float_keys = [k for k in dataset.observation_space.spaces.keys()
                   if k not in ("bev", "road_front", "road_back")]
     base = _base_space(dataset, use_beams, bev_crop, road3d)
@@ -156,7 +161,7 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     for ep, keep in zip(dataset.episodes, live):
         if not keep:
             continue
-        beams = obs_to_beams(ep["obs"]) if use_beams else None
+        beams = obs_to_beams(ep["obs"], lidar=lidar_beams) if use_beams else None
         bev_keys = ["bev"] if "bev" in ep["obs"] else []
         # a dataset collected with --road-3d carries the geometry; one that did not
         # has only the corridor painted on its BEV to read the road from
@@ -170,7 +175,7 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
         rear = None
         if not use_beams and bev_crop != "full" and bev_keys \
                 and "rear_beams" not in ep["obs"]:
-            rear = rear_beams(ep["obs"]["bev"])
+            rear = obs_to_beams(ep["obs"], lidar=lidar_beams)[..., REAR_BEAMS]
         steps = []
         for s in keep:
             obs = {k: ep["obs"][k][s] for k in float_keys}
@@ -365,7 +370,7 @@ def _save(model, out) -> Path:
 
 def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
                        bev_crop: str = "full", on_road_only: bool = False,
-                       road3d: bool = False):
+                       road3d: bool = False, lidar_beams: bool = False):
     """A replay buffer of the held-out split, or None when there is none.
 
     A dataset with no ``train/`` + ``validation/`` subdirectories has nothing
@@ -387,7 +392,7 @@ def _validation_buffer(args, data_dir, use_beams: bool, frames: int,
     val_dataset = load_dataset(data_dir, split=split)
     return build_replay_buffer(val_dataset, use_beams=use_beams, frames=frames,
                                bev_crop=bev_crop, on_road_only=on_road_only,
-                               road3d=road3d)
+                               road3d=road3d, lidar_beams=lidar_beams)
 
 
 def cmd_offline(args) -> None:
@@ -397,12 +402,13 @@ def cmd_offline(args) -> None:
     bev_crop = ("quarter" if args.quarter_bev
                 else "half" if args.half_bev else "full")
     road3d = getattr(args, "road_3d", False)
-    if road3d and (use_beams or bev_crop != "full"):
-        # the road as geometry replaces the raster channels outright, so there is
-        # no image to beam off and nothing to cut
-        print("note: --road-3d drops the BEV image and the beams, so --beams and "
-            "the BEV cuts have no effect on this run")
-        use_beams, bev_crop = False, "full"
+    lidar_beams = getattr(args, "lidar_beams", False)
+    if road3d and bev_crop != "full":
+        # the road as geometry takes the BEV image out of the observation, so
+        # there is no image left to cut
+        print("note: --road-3d takes the BEV image out of the observation, so "
+            "--half-bev and --quarter-bev have no effect on this run")
+        bev_crop = "full"
     # a beam is cut where its ray leaves the route's road, and the road geometry
     # describes a road the car is not on: either way, cloning by default imitates
     # only the steps the car was actually driving on that road
@@ -414,9 +420,9 @@ def cmd_offline(args) -> None:
     # --road-3d), each step seen as the last ``frames`` frames of every channel
     buffer = build_replay_buffer(dataset, use_beams=use_beams, frames=frames,
                                  bev_crop=bev_crop, on_road_only=on_road_only,
-                                 road3d=road3d)
+                                 road3d=road3d, lidar_beams=lidar_beams)
     obs_space = stacked_space(_base_space(dataset, use_beams, bev_crop, road3d),
                              frames)
     val_buffer = _validation_buffer(args, data_dir, use_beams, frames, bev_crop,
-                                    on_road_only, road3d)
+                                    on_road_only, road3d, lidar_beams)
     train_bc(args, buffer, obs_space, dataset.action_space, val_buffer)

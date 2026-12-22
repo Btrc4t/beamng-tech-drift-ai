@@ -538,16 +538,10 @@ def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int,
             road3d = True
             print(f"{args.init} observes the road as geometry: running with "
                   "--road-3d")
-    if road3d and use_beams:
-        # the road channel takes the BEV and the beams out of the observation, so
-        # a model built that way has no beams to match against
-        problems.append("it observes the road as geometry, which carries no BEV "
-                        "image or beams, while this run asks for the beams "
-                        "(--beams)")
     if model_beams != use_beams:
         if use_beams:
-            problems.append("it observes the BEV image, this run observes the "
-                            "beams (--beams)")
+            problems.append("it observes no beams, this run observes the beams "
+                            "(--beams)")
         else:
             use_beams = True
             print(f"{args.init} observes the beams: running with --beams")
@@ -592,7 +586,8 @@ def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int,
             f"{args.init} cannot be loaded into this run: " + "; ".join(problems)
             + "\ntrain it with: train.py online "
             + online_flags(args.algo, model_beams, model_route, model_frames,
-                           model_crop, model_road3d)
+                           model_crop, model_road3d,
+                           getattr(args, "lidar_beams", False))
         )
     return use_beams, use_route_obs, frames, bev_crop, road3d
 
@@ -618,14 +613,24 @@ def cmd_online(args) -> None:
               "circle")
         bev_crop = "full"
     use_road3d = getattr(args, "road_3d", False)
-    if use_road3d and (use_beams or bev_crop != "full"):
-        # the road channel replaces the raster: the BEV image and the beams come
-        # out of the observation, so those flags have nothing left to change
-        print("note: --road-3d takes the BEV image and the beams out of the "
-              "observation, so --beams, --half-bev and --quarter-bev have no "
-              "effect")
-        use_beams = False
+    lidar_beams = getattr(args, "lidar_beams", False)
+    if use_road3d and bev_crop != "full":
+        # the road channel takes the BEV image out of the observation, so there
+        # is no image left to cut
+        print("note: --road-3d takes the BEV image out of the observation, so "
+              "--half-bev and --quarter-bev have no effect")
         bev_crop = "full"
+    if use_road3d and use_beams:
+        print("note: --road-3d with --beams keeps the beams, read off the road's "
+              "margin points rather than off the BEV image, since the image is "
+              "gone")
+    if use_road3d and lidar_beams:
+        # road as geometry means the rig builds no LiDAR picture at all, so the
+        # opt-in reading has nothing to measure
+        print("note: --road-3d stops the LiDAR picture being built, so "
+              "--lidar-beams has nothing to read: the beams come off the road's "
+              "margin points")
+        lidar_beams = False
     if args.init:
         # the env is built before the model loads, so the model's own layout has
         # to be read off its zip first (see _match_init_layout)
@@ -640,15 +645,16 @@ def cmd_online(args) -> None:
             env = RouteObsWrapper(env)
         if use_beams:
             # the beams observation swaps the BEV image for 20 ultrasonic beams;
-            # a policy reads one or the other, never both
-            env = BeamsWrapper(env)
+            # a policy reads one or the other, never both. They read the road by
+            # default; --lidar-beams reads the LiDAR picture instead
+            env = BeamsWrapper(env, lidar=lidar_beams)
         if bev_crop != "full":
             # only the image the policy reads gets smaller: the env still builds
             # the whole BEV, road-corrected and with the route corridor on it
-            env = BEVCropWrapper(env, bev_crop)
+            env = BEVCropWrapper(env, bev_crop, lidar=lidar_beams)
         if use_road3d:
             # the road the route runs on, as the chain of quads its margin points
-            # make, in the car's own frame; it takes the BEV and the beams out
+            # make, in the car's own frame; it takes the BEV image out
             env = Road3DWrapper(env)
         return env
 

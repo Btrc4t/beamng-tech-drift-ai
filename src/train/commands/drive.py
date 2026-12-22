@@ -57,9 +57,9 @@ def cmd_drive(args) -> None:
     if use_route_obs:
         env = RouteObsWrapper(env)
     if use_beams:
-        env = BeamsWrapper(env)
+        env = BeamsWrapper(env, lidar=args.lidar_beams)
     if bev_crop != "full":
-        env = BEVCropWrapper(env, bev_crop)
+        env = BEVCropWrapper(env, bev_crop, lidar=args.lidar_beams)
     if args.road_3d or use_road3d:
         # the model was trained with the road as geometry, so the env has to hand
         # it the same channel; --road-3d also turns the window's BEV panel into
