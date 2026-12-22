@@ -250,7 +250,10 @@ uv run python -m data.curate play --replay <path/to/file.rpl>
 
 The test suite lives in `src/env/gymnasium/tests`. The pure-math and data
 tests run without the game; the env and benchmark tests launch BeamNG.drive
-once per session (about 48 s) and need `BNG_HOME` plus a display.
+once per session (about 48 s) and need `BNG_HOME` plus a display. Scratch probes
+in `src/investigation` are not part of the suite, and a run that selects no
+`game` test refuses to connect to BeamNG at all, so it cannot disturb a game a
+training run is using.
 
 ```bash
 # fast tests only (no game)
