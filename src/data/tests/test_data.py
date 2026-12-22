@@ -1398,29 +1398,40 @@ def test_compute_reward_reversing():
     from beamng_tech_env.core.constants import (
         ALIGN_REWARD_MAX_DELTA,
         ALIGN_REWARD_RATE,
-        DISTANCE_REWARD_MAX_DELTA,
         DRIFT_REWARD_MAX,
         OFFROAD_REWARD_MULT,
+        REVERSE_PROGRESS_MULT,
         WAYPOINT_RATE,
     )
     from beamng_tech_env.core.reward import compute_reward
 
-    # reversing: the drift and distance terms are dropped and the reward is the
-    # attack angle closing on the centerline
+    # reversing: the drift and speed terms are dropped, forward progress earns
+    # nothing, and the reward is the attack angle closing on the centerline
     total, comps = compute_reward(5.0, 80.0, 0.0, 5.0, reversing=True,
                                   attack_delta=30.0)
     assert comps["reversing"] is True
     assert comps["reward_mult"] == 1.0
     assert comps["align_reward"] == pytest.approx(ALIGN_REWARD_RATE * 30.0)
     assert total == pytest.approx(ALIGN_REWARD_RATE * 30.0)
-    assert comps["drift_reward"] == DRIFT_REWARD_MAX  # computed but not in the total
-    # 5 m in one step is 100 kph, so the distance term is capped at the metres
-    # a 50 kph car covers in a tick
-    assert comps["distance_reward"] == WAYPOINT_RATE * DISTANCE_REWARD_MAX_DELTA
+    assert comps["drift_reward"] == 0.0
+    # a reversing car is not driving the route, so progress it makes earns nothing
+    assert comps["distance_reward"] == 0.0
 
     # swinging further away from the centerline is punished
     total, _ = compute_reward(1.0, 0.0, 0.0, 1.0, reversing=True, attack_delta=-10.0)
     assert total == pytest.approx(-ALIGN_REWARD_RATE * 10.0)
+
+    # backing up along the route is charged, at REVERSE_PROGRESS_MULT of the rate a
+    # forward step is paid for progress, on top of whatever the realign earned
+    total, comps = compute_reward(1.0, 0.0, 0.0, -1.0, reversing=True,
+                                  attack_delta=10.0)
+    assert comps["wp_delta"] == pytest.approx(-1.0)
+    assert comps["distance_reward"] == pytest.approx(-WAYPOINT_RATE * REVERSE_PROGRESS_MULT)
+    assert total == pytest.approx(ALIGN_REWARD_RATE * 10.0
+                                  - WAYPOINT_RATE * REVERSE_PROGRESS_MULT)
+    # the same lost progress while driving forward is charged in full
+    total, _ = compute_reward(1.0, 0.0, 0.0, -1.0, attack_delta=10.0)
+    assert total == pytest.approx(-WAYPOINT_RATE)
 
     # no route (NaN attack delta): nothing to reward
     total, comps = compute_reward(1.0, 0.0, 0.0, 1.0, reversing=True,
