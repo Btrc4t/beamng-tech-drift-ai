@@ -581,7 +581,7 @@ def test_offline_can_imitate_on_the_road_as_geometry(tmp_path):
 
     from beamng_tech_env.core.constants import BEV_CORRIDOR_MAX, BEV_N
     from beamng_tech_env.envs.base import make_action_space, make_observation_space
-    from beamng_tech_env.wrappers import road3d_space
+    from beamng_tech_env.wrappers import road_space
 
     from train.commands.offline import build_replay_buffer
 
@@ -605,22 +605,27 @@ def test_offline_can_imitate_on_the_road_as_geometry(tmp_path):
     np.savez(tmp_path / "episode_000000.npz", **kwargs)
 
     buffer = build_replay_buffer(load_dataset(tmp_path), road3d=True)
-    assert "road3d" in buffer.observation_space.spaces
+    assert {"road_front", "road_back"} <= set(buffer.observation_space.spaces)
     assert "bev" not in buffer.observation_space.spaces
     assert buffer.size() == n
-    # the painted corridor is enough to fill the channel with real margin points
-    assert np.abs(buffer.observations["road3d"][0]).sum() > 0
+    # the painted corridor is enough to fill both sides with real margin points
+    assert np.abs(buffer.observations["road_front"][0]).sum() > 0
+    assert np.abs(buffer.observations["road_back"][0]).sum() > 0
 
     # an episode that recorded the geometry is read off it, not off the raster
-    shape = road3d_space(space).spaces["road3d"].shape
-    road = np.linspace(0.1, 0.9, int(np.prod(shape)), dtype=np.float32).reshape(shape)
-    kwargs["obs_road3d"] = np.tile(road, (n,) + (1,) * len(shape))
+    channels = {key: road_space(space).spaces[key].shape
+                for key in ("road_front", "road_back")}
+    road = {key: np.linspace(0.1, 0.9, int(np.prod(shape)), np.float32).reshape(shape)
+            for key, shape in channels.items()}
+    for key, shape in channels.items():
+        kwargs[f"obs_{key}"] = np.tile(road[key], (n,) + (1,) * len(shape))
     np.savez(tmp_path / "episode_000001.npz", **kwargs)
     buffer = build_replay_buffer(load_dataset(tmp_path), road3d=True)
     assert buffer.size() == 2 * n
-    assert np.allclose(buffer.observations["road3d"][n], road)
+    for key, channel in road.items():
+        assert np.allclose(buffer.observations[key][n], channel)
 
-    # the road channel is cloned on the road the route runs on, the same filter the
+    # the road channels are cloned on the road the route runs on, the same filter the
     # beams use
     filtered = build_replay_buffer(load_dataset(tmp_path), road3d=True,
                                    on_road_only=True)

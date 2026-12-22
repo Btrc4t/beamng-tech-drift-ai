@@ -527,7 +527,7 @@ def _match_init_layout(args, use_beams: bool, use_route_obs: bool, frames: int,
         return use_beams, use_route_obs, frames, bev_crop, road3d
     model_beams, model_route, model_frames, model_crop = observation_layout(
         space, make_observation_space())
-    model_road3d = "road3d" in getattr(space, "spaces", {})
+    model_road3d = "road_front" in getattr(space, "spaces", {})
     problems = []
 
     if model_road3d != road3d:

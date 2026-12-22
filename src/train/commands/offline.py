@@ -5,8 +5,8 @@ LiDAR BEV image and the route channels (attack/turn/speed) when the dataset
 carries them; ``--beams`` swaps the BEV image for 20 derived ultrasonic beams
 instead, each one the distance to the first raised LiDAR return along its
 bearing. ``--road-3d`` trades the picture of the road for its geometry: the
-recorded ``road3d`` channel where the episodes carry one, otherwise the road read
-off the corridor painted on their recorded BEV. ``--frames N`` feeds the policy N
+recorded ``road_front``/``road_back`` channels where the episodes carry them,
+otherwise the road read off the corridor painted on their recorded BEV. ``--frames N`` feeds the policy N
 frames of every channel, taken at
 the growth-rate offsets back from each step (0, 1, 2, 3, 5, 8 ...); the
 recorded episodes stay single-frame and the window is built per step, exactly
@@ -30,11 +30,11 @@ import torch as th
 from beamng_tech_env.wrappers import (
     beams_space,
     bev_crop_space,
-    bev_to_road3d,
+    bev_to_road,
     crop_bev,
     obs_to_beams,
     rear_beams,
-    road3d_space,
+    road_space,
 )
 
 from data.dataset import load_dataset, resolve_dataset, split_subdirs
@@ -93,7 +93,7 @@ def _base_space(dataset, use_beams: bool, bev_crop: str, road3d: bool):
     road's margin points; everything else is the beams or the (possibly cut) BEV.
     """
     if road3d:
-        return road3d_space(dataset.observation_space)
+        return road_space(dataset.observation_space)
     return bev_crop_space(beams_space(dataset.observation_space, use_beams),
                           bev_crop)
 
@@ -113,10 +113,10 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
     policy has. ``on_road_only`` drops the steps recorded off the road the route
     runs on, so the policy is imitated only on the driving the dataset shows on
     that road. ``road3d`` hands the policy the road as geometry instead of the
-    picture of it: the recorded ``road3d`` channel when the episode carries one,
-    otherwise the road read off the corridor painted on the recorded BEV (see
-    :func:`bev_to_road3d`), since the raster is the only trace of the route's road
-    an episode collected without the channel kept. ``done``
+    picture of it: the recorded ``road_front``/``road_back`` channels when the
+    episode carries them, otherwise the road read off the corridor painted on the
+    recorded BEV (see :func:`bev_to_road`), since the raster is the only trace of the
+    route's road an episode collected without the channels kept. ``done``
     is the terminated flag and each info carries TimeLimit.truncated so SB3
     bootstraps across truncations.
 
@@ -131,17 +131,17 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
         # there is no image to beam off and nothing to cut
         use_beams, bev_crop = False, "full"
     float_keys = [k for k in dataset.observation_space.spaces.keys()
-                  if k not in ("bev", "road3d")]
+                  if k not in ("bev", "road_front", "road_back")]
     base = _base_space(dataset, use_beams, bev_crop, road3d)
     space = stacked_space(base, frames)
     # the grid the buffer's image keeps: the recorded episodes usually still carry
     # the whole BEV, so the cut is made as each step is read
     bev_grid = base.spaces["bev"].shape[1:] if "bev" in base.spaces else None
-    if road3d and not any("road3d" in ep["obs"] or "bev" in ep["obs"]
+    if road3d and not any("road_front" in ep["obs"] or "bev" in ep["obs"]
                           for ep in dataset.episodes):
         raise SystemExit(
             "--road-3d needs the road the route runs on, and this dataset has "
-            "neither a recorded road3d channel nor a BEV to read it off"
+            "neither recorded road channels nor a BEV to read them off"
         )
     act_space = dataset.action_space
     # which steps of each episode make it into the buffer, decided before the
@@ -160,10 +160,11 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
         bev_keys = ["bev"] if "bev" in ep["obs"] else []
         # a dataset collected with --road-3d carries the geometry; one that did not
         # has only the corridor painted on its BEV to read the road from
-        recorded_road = ep["obs"].get("road3d")
-        derived_road = (bev_to_road3d(ep["obs"]["bev"], ep["obs"].get("drift_angle"),
-                                     ep["obs"].get("airspeed"), ep["obs"].get("gear"))
-                        if road3d and recorded_road is None and bev_keys else None)
+        recorded = {key: ep["obs"].get(key) for key in ("road_front", "road_back")}
+        derived_road = (bev_to_road(ep["obs"]["bev"], ep["obs"].get("drift_angle"),
+                                    ep["obs"].get("airspeed"), ep["obs"].get("gear"))
+                        if road3d and recorded["road_front"] is None and bev_keys
+                        else None)
         # the cut drops the rows behind the car, so the rear arc of the beams is
         # carried as its own channel, read off the grid as recorded
         rear = None
@@ -183,8 +184,9 @@ def build_replay_buffer(dataset, use_beams: bool = True, frames: int = 1,
                 if rear is not None:
                     obs["rear_beams"] = rear[s]
             if road3d:
-                obs["road3d"] = (recorded_road[s] if recorded_road is not None
-                                else derived_road[s])
+                for key in ("road_front", "road_back"):
+                    obs[key] = (recorded[key][s] if recorded[key] is not None
+                                else derived_road[key][s])
             steps.append(obs)
         for i, s in enumerate(keep):
             # the episode's last kept step has no successor among the kept steps:

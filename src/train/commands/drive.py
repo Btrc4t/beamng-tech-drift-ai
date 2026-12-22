@@ -40,7 +40,7 @@ def cmd_drive(args) -> None:
         space = algo.load(model_path, verbose=0).observation_space
     use_beams = "beams" in space.spaces
     use_route_obs = "attack" in space.spaces or "speed" in space.spaces
-    use_road3d = "road3d" in space.spaces
+    use_road3d = "road_front" in space.spaces
     # the frame count the model was trained with: stacking multiplies one axis
     # of every channel by that count, so it is readable off the saved space
     from beamng_tech_env.envs.base import make_observation_space

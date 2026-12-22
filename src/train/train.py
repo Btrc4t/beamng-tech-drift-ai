@@ -256,11 +256,12 @@ def main() -> None:
                         "loop is not slowed (needs a display)")
     p.add_argument("--road-3d", action="store_true",
                    help="observe the road the route runs on as geometry: the "
-                        "road within 60 m of the car in every direction, cut "
-                        "back to 15 m behind it and merged where waypoints land "
-                        "less than 5 m apart, as up to 40 waypoints each "
-                        "carrying the road's left and right margin point in the "
-                        "car's own frame (adds the road3d observation channel)")
+                        "route sampled every 5 m of route around the car, 12 "
+                        "waypoints in front of it and 3 behind it, the front side "
+                        "starting with the cross-section the road makes through the "
+                        "middle of the car's base, each waypoint carrying the road's "
+                        "left and right margin point in the car's own frame (adds "
+                        "the road_front and road_back observation channels)")
     p.add_argument("--endpoints", type=str, default=None,
                    help="comma-separated host:port list of game hosts to "
                         "train against in parallel (e.g. "
@@ -342,13 +343,12 @@ def main() -> None:
                         "cut, and the cut is made when the buffer is built "
                         "(default: the full BEV)")
     p.add_argument("--road-3d", action="store_true",
-                   help="imitate on the road as geometry (the road3d channel: "
-                        "the road within 60 m of the car in every direction, cut "
-                        "back to 15 m behind it and merged where waypoints land "
-                        "less than 5 m apart) instead of the BEV image or the "
-                        "beams; a dataset recorded with --road-3d carries it, "
-                        "otherwise it is read off the corridor painted on the "
-                        "recorded BEV")
+                   help="imitate on the road as geometry (the road_front and "
+                        "road_back channels: the route sampled every 5 m, 12 "
+                        "waypoints in front of the car and 3 behind it) instead of "
+                        "the BEV image or the beams; a dataset recorded with "
+                        "--road-3d carries it, otherwise it is read off the corridor "
+                        "painted on the recorded BEV")
     p.add_argument("--frames", type=int, default=1,
                    help="imitate with N frames of every channel as the "
                         "observation, spaced by the growth rate back from each "
@@ -378,10 +378,11 @@ def main() -> None:
                         "telemetry) on a background thread, so the agent "
                         "loop is not slowed (needs a display)")
     p.add_argument("--road-3d", action="store_true",
-                   help="observe the road as geometry (the road3d channel: the "
-                        "route's waypoints, each with its left and right margin "
-                        "point in the car's frame), and draw it as a 3D view in "
-                        "the debug window instead of the top-down BEV")
+                   help="observe the road as geometry (the road_front and "
+                        "road_back channels: the route sampled every 5 m, each "
+                        "waypoint with its left and right margin point in the "
+                        "car's frame), and draw it as a 3D view in the debug window "
+                        "instead of the top-down BEV")
     p.add_argument("--off-road-mult", type=float, default=None,
                    help="what a step taken off the road the route runs on keeps of "
                         "its reward (0 pays nothing, 1 pays it like an on-road "
@@ -441,11 +442,11 @@ def main() -> None:
                    help="the observation the student is trained on: the 20 "
                         "derived ultrasonic beams, the LiDAR BEV image (SB3 "
                         "runs a CNN over the image), or the road as geometry "
-                        "(the road3d channel, the same as --road-3d). Default: "
-                        "whatever the teacher itself observes. The teacher's own "
-                        "channels are re-derived from the student's layout, so a "
-                        "beams-only teacher can teach a convolutional student and "
-                        "the other way round")
+                        "(the road_front and road_back channels, the same as "
+                        "--road-3d). Default: whatever the teacher itself "
+                        "observes. The teacher's own channels are re-derived from "
+                        "the student's layout, so a beams-only teacher can teach a "
+                        "convolutional student and the other way round")
     p.add_argument("--half-bev", action="store_true",
                    help="train the student on only the forward half of the BEV "
                         "image (its top BEV_N // 2 rows); needs the student to "
@@ -522,10 +523,11 @@ def main() -> None:
                    help="show a live cv2 debug window (BEV + beams + telemetry) "
                         "on a background thread (needs a display)")
     p.add_argument("--road-3d", action="store_true",
-                   help="give the student the road as geometry (the road3d "
-                        "channel: the route's waypoints, each with its left and "
-                        "right margin point in the car's frame), and draw it as a "
-                        "3D view in the debug window instead of the top-down BEV")
+                   help="give the student the road as geometry (the road_front and "
+                        "road_back channels: the route sampled every 5 m, each "
+                        "waypoint with its left and right margin point in the car's "
+                        "frame), and draw it as a 3D view in the debug window "
+                        "instead of the top-down BEV")
     p.set_defaults(func=cmd_distill)
 
     args = parser.parse_args()

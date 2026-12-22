@@ -223,10 +223,11 @@ def main(argv=None) -> None:
                              "centerline + telemetry); used with --drive")
     parser.add_argument("--road-3d", action="store_true",
                         help="observe the road the route runs on as geometry (the "
-                             "road3d channel: the route's waypoints, each with its "
-                             "left and right road margin point in the car's frame) "
-                             "instead of the BEV image or the beams; with --debug "
-                             "the window's BEV panel becomes a 3D view of that road")
+                             "road_front and road_back channels: the route sampled "
+                             "every 5 m, each waypoint with its left and right road "
+                             "margin point in the car's frame) instead of the BEV "
+                             "image or the beams; with --debug the window's BEV "
+                             "panel becomes a 3D view of that road")
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--steering-lag", type=int, default=DEFAULT_STEERING_LAG,
                        help="how many recorded steps the steering observation is "

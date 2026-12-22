@@ -53,7 +53,7 @@ from pathlib import Path
 import numpy as np
 import torch as th
 from beamng_tech_env.core.constants import N_BEAMS, N_REAR_BEAMS, REAR_BEAMS
-from beamng_tech_env.wrappers import bev_to_beams, road3d_to_beams, travel_direction
+from beamng_tech_env.wrappers import bev_to_beams, road_to_beams, travel_direction
 from stable_baselines3.common.buffers import DictReplayBuffer
 from stable_baselines3.common.logger import configure
 
@@ -310,21 +310,24 @@ def _beams_of_stack(bev, rear=None) -> np.ndarray:
     return beams.reshape(-1).astype(np.float32)
 
 
-def _beams_of_road3d(channel, observation=None) -> np.ndarray:
-    """The beams of a frame-stacked road3d observation, flat like a beams model wants.
+def _beams_of_road(observation) -> np.ndarray:
+    """The beams of a frame-stacked road observation, flat like a beams model wants.
 
-    The stacked road3d channel carries its frames along the last axis, three
-    numbers per waypoint each, so it is split back into frames, each frame's beams
-    are read off the road's footprint, and the readings are laid out oldest frame
-    first - the order SB3's VecFrameStack puts the frames of a stacked beams
-    channel in. The bearings start at the direction the car is travelling, exactly
-    as they do for the beams the env measures off the LiDAR, so ``observation``
-    supplies the drift angle that turns the car's nose into that direction.
+    Each of the two road channels carries its frames along the last axis, three
+    numbers per waypoint each, so both are split back into frames, the two sides of
+    each frame are joined into the road's footprint, and the readings are laid out
+    oldest frame first - the order SB3's VecFrameStack puts the frames of a stacked
+    beams channel in. The bearings start at the direction the car is travelling,
+    exactly as they do for the beams the env measures off the LiDAR, so
+    ``observation`` supplies the drift angle that turns the car's nose into that
+    direction.
     """
-    pts = np.asarray(channel)
-    frames = max(pts.shape[-1] // 3, 1)
+    front = np.asarray(observation["road_front"])
+    back = np.asarray(observation["road_back"])
+    frames = max(front.shape[-1] // 3, 1)
     travel = travel_direction(observation) if observation is not None else None
-    return np.concatenate([road3d_to_beams(pts[..., 3 * i:3 * i + 3], travel)
+    return np.concatenate([road_to_beams(front[..., 3 * i:3 * i + 3],
+                                        back[..., 3 * i:3 * i + 3], travel)
                            for i in range(frames)]).astype(np.float32)
 
 
@@ -345,13 +348,13 @@ class _TeacherView:
         # the beams are rebuilt from the BEV image, or from the road's footprint
         # when the student carries the road as geometry; the rear arc only comes
         # off an image
-        derivable = {"beams"} if "road3d" in env_space.spaces else set()
+        derivable = {"beams"} if "road_front" in env_space.spaces else set()
         if "bev" in env_space.spaces:
             derivable |= {"beams", "rear_beams"}
         missing = set(self.space.spaces) - set(env_space.spaces) - derivable
         if missing:
-            hint = ("--dest-obs road3d" if "road3d" in missing
-                    else "--dest-obs beams or --dest-obs bev")
+            hint = ("--dest-obs road3d" if _layout_name(self.space) == "road3d"
+                else "--dest-obs beams or --dest-obs bev")
             raise SystemExit(
                 f"the teacher observes {sorted(missing)} but the student's "
                 f"observation carries none of them and nothing they can be "
@@ -368,8 +371,8 @@ class _TeacherView:
             elif key == "beams" and "bev" in observation:
                 viewed[key] = _beams_of_stack(observation["bev"],
                                             observation.get("rear_beams"))
-            elif key == "beams" and "road3d" in observation:
-                viewed[key] = _beams_of_road3d(observation["road3d"], observation)
+            elif key == "beams" and "road_front" in observation:
+                viewed[key] = _beams_of_road(observation)
         return viewed
 
     def predict(self, observation, state=None, episode_start=None,
@@ -422,7 +425,7 @@ def _teacher_view(model, env_space):
 def _layout_name(space) -> str:
     """The observation layout a space is: "road3d", "beams" or "bev"."""
     spaces = getattr(space, "spaces", {})
-    if "road3d" in spaces:
+    if "road_front" in spaces:
         return "road3d"
     return "beams" if "beams" in spaces else "bev"
 

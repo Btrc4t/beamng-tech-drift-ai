@@ -316,16 +316,16 @@ def test_a_beams_teacher_reads_a_road_geometry_student(tiny_env):
     geometry are cut where that road's footprint ends, frame by frame, in the flat
     layout a stacked beams model expects."""
     from beamng_tech_env.core.constants import BEAM_ANGLES, LIDAR_MAX_DIST
-    from beamng_tech_env.core.world import RoadSpine
+    from beamng_tech_env.core.world import RoadSpine, road_sides
     from beamng_tech_env.wrappers import (
         BeamsWrapper,
         Road3DWrapper,
-        road3d_channel,
-        road3d_to_beams,
+        road_channels,
+        road_to_beams,
         travel_direction,
     )
 
-    from train.commands.distill import _beams_of_road3d, _teacher_view, run_distillation
+    from train.commands.distill import _beams_of_road, _teacher_view, run_distillation
     from train.common import frame_stack
 
     frames = 2
@@ -337,14 +337,19 @@ def test_a_beams_teacher_reads_a_road_geometry_student(tiny_env):
     env = frame_stack(DummyVecEnv([lambda: Road3DWrapper(tiny_env)]), frames)
     view = _teacher_view(teacher, env.observation_space)
 
+    def _road(spine):
+        front, back = road_sides(spine, 15.0, np.zeros(3), np.eye(3))
+        return road_channels({"edges": front, "edges_back": back})
+
     xs = list(np.arange(-15.0, 61.0, 5.0))
-    long_road = road3d_channel({"edges": RoadSpine([[x, 0.0, 1.5] for x in xs],
-                                                   [4.0] * len(xs)).margins()})
-    short_road = road3d_channel({
-        "edges": RoadSpine([[-15.0, 0.0, 1.5], [0.0, 0.0, 1.5], [20.0, 0.0, 1.5]],
-                           [4.0, 4.0, 4.0]).margins()})
+    long_road = _road(RoadSpine([[x, 0.0, 1.5] for x in xs], [4.0] * len(xs)))
+    short_road = _road(RoadSpine([[-15.0, 0.0, 1.5], [0.0, 0.0, 1.5], [20.0, 0.0, 1.5]],
+                                 [4.0, 4.0, 4.0]))
     obs = env.observation_space.sample()
-    obs["road3d"] = np.concatenate([long_road, short_road], axis=-1).astype(np.float32)
+    # the frames of a stacked non-image channel run along its last axis, oldest first
+    for key in ("road_front", "road_back"):
+        obs[key] = np.concatenate([long_road[key], short_road[key]],
+                                  axis=-1).astype(np.float32)
     # the car is drifting 48 degrees: the beams' bearings start at the direction it
     # is travelling, not at the nose the road runs along, so the reading straight
     # down the nose is the one that runs the length of the road
@@ -358,10 +363,12 @@ def test_a_beams_teacher_reads_a_road_geometry_student(tiny_env):
     assert set(viewed) == set(teacher.observation_space.spaces)
     assert viewed["beams"].shape == (frames * N_BEAMS,)
     np.testing.assert_allclose(viewed["beams"],
-                               np.concatenate([road3d_to_beams(long_road, travel),
-                                              road3d_to_beams(short_road, travel)]),
+                               np.concatenate([road_to_beams(long_road["road_front"],
+                                                             long_road["road_back"], travel),
+                                              road_to_beams(short_road["road_front"],
+                                                            short_road["road_back"], travel)]),
                                atol=1e-6)
-    np.testing.assert_allclose(_beams_of_road3d(obs["road3d"], obs), viewed["beams"])
+    np.testing.assert_allclose(_beams_of_road(obs), viewed["beams"])
     angles = np.asarray(BEAM_ANGLES)
     nose = int(np.argmin(np.abs(angles + drift)))  # the bearing pointing at the nose
     travel_beam = int(np.argmin(np.abs(angles)))   # the direction of travel
