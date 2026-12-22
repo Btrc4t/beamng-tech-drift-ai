@@ -1378,12 +1378,12 @@ def test_compute_reward_multipliers():
     assert comps["drift_reward"] == pytest.approx(DRIFT_REWARD_MAX)
     assert total == 0.0
 
-    # a damaged off-road step scores nothing either: the hit is still reported in
-    # the components, but the step itself pays 0
+    # a damaged off-road step pays the crash: the driving is worth nothing, but
+    # the off-road multiplier never scales the damage penalty
     total, comps = compute_reward(0.5, 50.0, 100.0, 0.5, offroad=True)
     assert comps["damage_suppressed"] is True
     assert comps["dmg_reward"] == pytest.approx(-0.5)
-    assert total == 0.0
+    assert total == pytest.approx(-0.5)
 
     # on the road, a total below REWARD_DEADBAND is noise and reads 0
     total, comps = compute_reward(0.5, 0.016, 0.0, 0.0)
@@ -1523,12 +1523,12 @@ def test_compute_reward_off_route():
                               attack_delta=30.0, off_route=True)
     assert total == 0.0
 
-    # off-road: the damage penalty is reported but the step pays nothing
+    # off-road and off the route: the driving pays nothing, the hit still does
     total, comps = compute_reward(1.0, 0.0, 100.0, 0.0, offroad=True,
                                   off_route=True)
     assert comps["reward_mult"] == OFFROAD_REWARD_MULT
     assert comps["dmg_reward"] == pytest.approx(-0.5)
-    assert total == 0.0
+    assert total == pytest.approx(-0.5)
 
     # on the route (the default) nothing changes
     total, comps = compute_reward(1.0, 0.0, 0.0, 1.0)

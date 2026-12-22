@@ -231,8 +231,9 @@ def main() -> None:
                         "pose it stopped at)")
     p.add_argument("--off-road-mult", type=float, default=None,
                    help="what a step taken off the road the route runs on keeps of "
-                        "its reward: 0 (OFFROAD_REWARD_MULT, the default) pays "
-                        "nothing at all, 1 pays it as if the car were on the road")
+                        "its driving reward: 0 (OFFROAD_REWARD_MULT, the default) "
+                        "pays nothing for it, 1 pays it as if the car were on the "
+                        "road; a damage penalty is charged either way")
     p.add_argument("--no-off-road-termination", action="store_true",
                    help="do not end an episode when the car has been off the road "
                         "it is meant to drive for OFFROAD_TERMINATION_STEPS steps "

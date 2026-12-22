@@ -506,7 +506,8 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     car to the game's built-in AI, which is what makes it the teacher.
     ``off_road_termination`` is False when the student is allowed to drive off the
     road it is meant to drive without the episode ending, and ``off_road_mult`` is
-    what such a step keeps of its reward (0, nothing, by default).
+    what such a step keeps of its driving reward (0, nothing, by default); a
+    damage penalty is charged whatever that says.
     """
     import beamng_tech_env  # noqa: F401  (registers the env id)
     import gymnasium as gym
