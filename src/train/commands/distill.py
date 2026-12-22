@@ -554,7 +554,11 @@ def _build_env(teacher_space, dest_obs: str, debug_window: bool, log_dir: Path,
     env = Monitor(env, filename=str(log_dir / "monitor.csv"))
     if debug_window:
         from beamng_tech_env.debug import DebugWindowWrapper
-        env = DebugWindowWrapper(env)
+        # a teacher that reads beams makes the derived rays worth drawing even for
+        # a student carried on the road as geometry; otherwise 3D mode shows only
+        # the road
+        env = DebugWindowWrapper(
+            env, show_beams="beams" in getattr(teacher_space, "spaces", {}))
     return frame_stack(DummyVecEnv([lambda: env]), frames), frames, route_obs
 
 

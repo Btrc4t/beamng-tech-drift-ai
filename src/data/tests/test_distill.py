@@ -406,9 +406,9 @@ def test_a_beams_teacher_reads_a_road_geometry_student(tiny_env):
     travel_beam = int(np.argmin(np.abs(angles)))   # the direction of travel
     # the road runs past the range along the nose, and the beam down the travel
     # direction is cut at the road's margin 4 m to the side, 5.38 m out, reported
-    # down the half metre ladder as 5 m
+    # down the tenth metre ladder as 5.3 m
     assert viewed["beams"][nose] == pytest.approx(1.0)
-    assert viewed["beams"][travel_beam] == pytest.approx(5.0 / LIDAR_MAX_DIST)
+    assert viewed["beams"][travel_beam] == pytest.approx(5.3 / LIDAR_MAX_DIST)
     # the newer frame's road ends at 20 m, so along the nose it reads that far
     assert viewed["beams"][N_BEAMS + nose] == pytest.approx(20.0 / LIDAR_MAX_DIST)
     student = PPO(PpoPolicy, env, policy_kwargs={"net_arch": [16]},
