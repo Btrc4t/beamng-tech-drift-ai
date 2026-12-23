@@ -370,7 +370,7 @@ def test_a_beams_teacher_reads_a_road_geometry_student(tiny_env):
     view = _teacher_view(teacher, env.observation_space)
 
     def _road(spine):
-        front, back = road_sides(spine, 15.0, np.zeros(3), np.eye(3))
+        front, back = road_sides(spine, np.zeros(3), np.eye(3))
         return road_channels({"edges": front, "edges_back": back})
 
     xs = list(np.arange(-15.0, 61.0, 5.0))

@@ -1398,7 +1398,6 @@ def test_compute_reward_reversing():
     from beamng_tech_env.core.constants import (
         ALIGN_REWARD_MAX_DELTA,
         ALIGN_REWARD_RATE,
-        DRIFT_REWARD_MAX,
         OFFROAD_REWARD_MULT,
         REVERSE_PROGRESS_MULT,
         WAYPOINT_RATE,
