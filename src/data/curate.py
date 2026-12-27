@@ -88,7 +88,7 @@ Run it from ``src/`` (so the ``data`` package is importable)::
     # split the dataset into train/ and validation/ (the Hub split layout)
     python -m data.curate split --data data
 
-    # render episode 6 as a video (BEV + telemetry)
+    # render episode 6 as a video (the 3D world + telemetry)
     python -m data.curate video --data data --episode 6
 
     # launch the game and play episode 6's replay (no menus)
@@ -114,9 +114,13 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     DEFAULT_LEVEL,
     LIDAR_MAX_DIST,
+    SPINE_AHEAD_OFFSETS,
+    SPINE_BEHIND_OFFSETS,
+    SPINE_SCALE_M,
     STEERING_AXES,
     gear_to_action,
 )
+from beamng_tech_env.core.render3d import DEFAULT_CAR_SIZE, default_car_base
 from beamng_tech_env.core.roads import Route
 from beamng_tech_env.core.rpl import game_save_dir
 
@@ -892,6 +896,73 @@ def _gate_states(progress, gate_s):
     return states
 
 
+def _frame_axes(fwd, left):
+    """The BEV grid's axes as a (3, 3) matrix whose columns are forward, left, up."""
+    fwd = np.asarray(fwd, float)
+    left = np.asarray(left, float)
+    up = np.cross(fwd, left)
+    up = up / max(float(np.linalg.norm(up)), 1e-9)
+    return np.stack([fwd, left, up], axis=1)
+
+
+def _turned_to_car_frame(points, angle):
+    """Grid-frame points turned into the car's own frame.
+
+    The grid is aligned to the direction the car is travelling while the road's
+    margin points are measured in the car's frame, so the drift angle is the turn
+    between the two frames and the same point comes out of it rotated by that angle.
+    """
+    points = np.asarray(points, float)
+    if angle == 0.0 or points.size == 0:
+        return points
+    cos, sin = np.cos(angle), np.sin(angle)
+    out = points.copy()
+    forward, side = points[..., 0], points[..., 1]
+    out[..., 0] = forward * cos - side * sin
+    out[..., 1] = forward * sin + side * cos
+    return out
+
+
+def _road_lines(centerline, half_widths, distances, origin):
+    """The road's two margin points at each of ``distances`` metres of route.
+
+    The recorded centerline is one point per metre of route and carries the width of
+    the road at every one of them, so a cross-section is that point plus or minus the
+    half width along the direction square to the road there, measured from ``origin``.
+    A distance past the end of the route has no road and comes back as zeros, which is
+    how the panel leaves the empty rungs of the ladder out.
+    """
+    lines = np.zeros((len(distances), 2, 3), float)
+    n = len(centerline)
+    up = np.array([0.0, 0.0, 1.0])
+    for k, distance in enumerate(distances):
+        i = int(round(float(distance)))
+        if i < 0 or i >= n:
+            continue
+        tangent = centerline[min(i + 1, n - 1)] - centerline[max(i - 1, 0)]
+        norm = float(np.linalg.norm(tangent))
+        if norm < 1e-6:
+            continue
+        side = np.cross(up, tangent / norm)
+        side /= max(float(np.linalg.norm(side)), 1e-9)
+        half = (float(half_widths[i]) if half_widths is not None
+                and i < len(half_widths) else 3.0)
+        lines[k, 0] = centerline[i] + half * side - origin
+        lines[k, 1] = centerline[i] - half * side - origin
+    return lines
+
+
+def _route_distance(centerline, pos):
+    """How far along the recorded route ``pos`` sits.
+
+    The centerline is resampled every metre of route, so its nearest index is the
+    arc length; this is the fallback for episodes that never recorded the progress
+    channel.
+    """
+    away = np.asarray(centerline, float) - np.asarray(pos, float)
+    return float(np.argmin((away * away).sum(axis=1)))
+
+
 def _render_chunk(args):
     """Worker: render frames [start, end) of one episode into memory.
 
@@ -967,6 +1038,62 @@ def _render_chunk(args):
                 (route or {}).get("half_widths")).road_surface()
         except Exception:
             surface = None
+    progress = (route or {}).get("progress")
+    half_widths = (route or {}).get("half_widths")
+
+    def _view3d(obs_t, t):
+        """The 3D panel for one frame, built from the route alone.
+
+        The road the route runs on is sampled on the same ladder of route metres the
+        world model is handed: the cross-section where the car stands, then 1, 2, 4,
+        7, 12, 20, 33 and 54 metres of route ahead of it and 1, 2 and 4 metres behind.
+        An episode that collected the road as geometry already carries that ladder;
+        otherwise the recorded centerline and its widths are the road. Nothing here
+        reads the BEV raster.
+        """
+        theta = 0.0
+        if obs_t.get("drift_angle") is not None:
+            theta = np.deg2rad(float(np.asarray(obs_t["drift_angle"]).reshape(-1)[-1])
+                              * 180.0)
+        if obs_t.get("road_front") is not None and obs_t.get("road_back") is not None:
+            front = np.asarray(obs_t["road_front"], float)
+            back = np.asarray(obs_t["road_back"], float)
+            # a frame stack keeps its newest frame last, so that is the one drawn
+            if front.ndim == 4:
+                front = front[..., -3:]
+            if back.ndim == 4:
+                back = back[..., -3:]
+            front = front.reshape(-1, 2, 3) * SPINE_SCALE_M
+            back = back.reshape(-1, 2, 3) * SPINE_SCALE_M
+        elif (centerline is not None and bev_pos is not None
+                and np.isfinite(bev_pos[t]).all()
+                and np.isfinite(bev_fwd[t]).all()
+                and np.isfinite(bev_left[t]).all()):
+            s0 = (float(progress[t]) if progress is not None and t < len(progress)
+                  else _route_distance(centerline, bev_pos[t]))
+            ahead = [0.0] + [float(step) for step in SPINE_AHEAD_OFFSETS]
+            behind = [float(step) for step in SPINE_BEHIND_OFFSETS]
+            lines = _road_lines(centerline, half_widths,
+                                [s0 + step for step in ahead] +
+                                [s0 - step for step in behind], bev_pos[t])
+            axes = _frame_axes(bev_fwd[t], bev_left[t])
+            front = _turned_to_car_frame(lines[:len(ahead)] @ axes, theta)
+            back = _turned_to_car_frame(lines[len(ahead):] @ axes, theta)
+        else:
+            return None
+        steering = 0.0
+        if obs_t.get("steering") is not None:
+            value = float(np.asarray(obs_t["steering"]).reshape(-1)[-1])
+            steering = value if np.isfinite(value) else 0.0
+        # a rung with nothing on it is its two margin points left at zero, so the
+        # filled ones are how much road there is to draw
+        filled = int((front != 0).any(axis=(1, 2)).sum()
+                     + (back != 0).any(axis=(1, 2)).sum())
+        return {"edges": front, "edges_back": back,
+                "ego": default_car_base(), "car_height": DEFAULT_CAR_SIZE[2],
+                "travel": np.array([np.cos(theta), np.sin(theta), 0.0]),
+                "steering": steering, "segments": max(filled - 1, 0)}
+
     frames = np.empty((end - start, layout.height, layout.width, 3),
                       dtype=np.uint8)
     for i, t in enumerate(range(start, end)):
@@ -1014,14 +1141,15 @@ def _render_chunk(args):
             attack_angle=(float(attack_arr[t].reshape(-1)[0])
                           * ROUTE_ANGLE_MAX) if attack_arr is not None else None,
             turn_ahead=(float(turn_arr[t].reshape(-1)[0]) * ROUTE_ANGLE_MAX)
-            if turn_arr is not None else None)
+            if turn_arr is not None else None,
+            view3d=_view3d(obs_t, t))
         frames[i] = debug._render_frame(cv2, payload, traces, layout)
     return (layout.width, layout.height, frames)
 
 
 def _render_video(ep, out_path, fps, width, workers=None):
-    """Render an episode to an MJPEG ``.mp4`` (BEV + telemetry) through the
-    live debug window's render path (beamng_tech_env.debug), so the video and
+    """Render an episode to an MJPEG ``.mp4`` (the 3D road + telemetry) through
+    the live debug window's render path (beamng_tech_env.debug), so the video and
     the window stay in sync. Frames are rendered in parallel across worker
     processes (kept in memory) and written in order. ``width`` is the window
     width in pixels; ``workers`` caps the number of parallel renderers
