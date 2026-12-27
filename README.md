@@ -8,12 +8,12 @@ playthrough dataset ([`data/human`](https://huggingface.co/datasets/daringeyes/b
 ## Published models
 
 Trained model weights are public under the `published/` directory 
-(for example `published/models/TD3/2026.10.27-11.12/best_model.zip`), so a fresh git clone
+(for example `published/models/TD3/2026.12.23-16.20/best_model.zip`), so a fresh git clone
 can drive a trained policy without training one first. To see it in action, use the `drive` subcommand of the train module (with `env-drift-tools` sourced; first complete the [Setup](#setup)):
 
 ```bash
 uv run src/train/train.py drive \
-  --model published/models/TD3/2026.10.27-11.12/best_model.zip --seed 78 --episodes 10
+  --model published/models/TD3/2026.12.23-16.20/best_model.zip --seed 78 --episodes 10
 ```
 
 ## Documentation
