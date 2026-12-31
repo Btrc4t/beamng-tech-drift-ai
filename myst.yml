@@ -17,6 +17,7 @@ project:
         - file: docs/03_vector_env.ipynb
         - file: docs/04_learning.ipynb
         - file: docs/05_realistic_env.ipynb
+        - file: docs/06_conclusion.ipynb
     - title: RL Gymnasium Environment
       file: src/env/gymnasium/README.md
 
