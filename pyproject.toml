@@ -27,6 +27,7 @@ dev = [
   "pytest==9.1.1",
   "ruff==0.17.6",
   "pre-commit==4.4.0",
+  "notebook==7.7.0",
 ]
 
 [tool.uv.sources]
