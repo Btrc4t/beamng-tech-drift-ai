@@ -5,6 +5,12 @@ The project provides a Gymnasium environment ([`beamng_tech_env/BeamNGTech-v0.39
 checked out as the `src/env/gymnasium` submodule), a recorded human
 playthrough dataset ([`data/human`](https://huggingface.co/datasets/daringeyes/beamng-tech-drift), a git submodule), and supporting tools for training policies online (PPO, TD3) or offline (behavior cloning), recording driving data, curating recorded data and driving pre-trained models (letting them act in the game).
 
+## Watch
+
+[Spatial AI, driving a drift car in BeamNG.tech](https://www.youtube.com/watch?v=KfQ7qjVYyVY) - the agent following a planned route, with the debug overlay showing the beams, the ladder of route gates ahead of the car and the telemetry it is handed.
+
+[![Spatial AI, driving a drift car in BeamNG.tech](https://img.youtube.com/vi/KfQ7qjVYyVY/maxresdefault.jpg)](https://www.youtube.com/watch?v=KfQ7qjVYyVY)
+
 ## Documentation
 
 The notebooks in `docs/` are meant to be a beginner friendly introduction into machine learning.
